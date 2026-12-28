@@ -90,6 +90,10 @@ impl RemoteJournalSnapshot {
         self.display_records.as_ref()?.text_append_rows
     }
 
+    pub(crate) fn staged_text_append_counts(&self) -> Option<(usize, usize)> {
+        self.display_records.as_ref()?.text_append_counts()
+    }
+
     pub(crate) fn scan_display(
         &mut self,
         consume: impl FnMut(JournalRecord) -> Result<()>,
@@ -121,10 +125,11 @@ impl RemoteJournalSnapshot {
 
     pub(crate) fn scan_display_capturing_prefix(
         &mut self,
+        text_appends: bool,
         mut consume: impl FnMut(StagedRenderRecord) -> Result<()>,
     ) -> Result<()> {
         match &mut self.display_records {
-            Some(records) => records.scan_capturing_prefix(consume),
+            Some(records) => records.scan_capturing_prefix(text_appends, consume),
             None => self.scan_from(0, is_display_kind, |record| {
                 consume(StagedRenderRecord::Journal(record))
             }),

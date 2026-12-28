@@ -5,6 +5,7 @@
 //! journal payload is dropped before reading the next one. The returned rows are
 //! unpublished until every pass succeeds.
 use anyhow::Result;
+use std::{collections::HashMap, num::NonZeroU64};
 
 use super::super::rows::reserve_text_append_tail;
 
@@ -61,9 +62,9 @@ fn render_source(
         let allow_compact = share.is_some();
         if let Some(share) = share
             && requests.is_empty()
-            && let Some(count) = source.staged_text_append_rows()
-            && let Some(rows) = collect_text_appends(count, share, |visit| {
-                source.scan_display_capturing_prefix(visit)
+            && let Some((count, batches)) = source.staged_text_append_counts()
+            && let Some(rows) = collect_text_appends(count, batches, share, |visit| {
+                source.scan_display_capturing_prefix(true, visit)
             })?
         {
             return Ok(PendingRows::Memory(DisplayRows::Text(rows)));
@@ -71,7 +72,7 @@ fn render_source(
         return render_causal(
             &mut |visit| {
                 if allow_compact {
-                    source.scan_display_capturing_prefix(visit)
+                    source.scan_display_capturing_prefix(false, visit)
                 } else {
                     source.scan_display(|record| visit(StagedRenderRecord::Journal(record)))
                 }
@@ -600,16 +601,33 @@ fn text_append_len(record: &JournalRecord) -> Option<usize> {
     }
 }
 
+// Dense staged histories repeat the same sequence/clock pair for every row
+// in the source append. Keep only its small index per message. A repeated ID
+// (including a mismatched staged file) still uses the exact old ordering.
+enum FirstAppendDates {
+    PerMessage(HashMap<MessageId, (NonZeroU64, i64)>),
+    Grouped {
+        dates: HashMap<MessageId, u16>,
+        stamps: Vec<(NonZeroU64, i64)>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct AppendDate {
+    record: (NonZeroU64, i64),
+    group: u16,
+}
+
 struct TextAppends {
     state: TranscriptProjectionState,
-    first_dates: Option<std::collections::HashMap<MessageId, (std::num::NonZeroU64, i64)>>,
+    first_dates: Option<FirstAppendDates>,
 }
 
 impl TextAppends {
     fn new(multiple: bool) -> Self {
         Self {
             state: TranscriptProjectionState::default(),
-            first_dates: multiple.then(std::collections::HashMap::new),
+            first_dates: multiple.then(|| FirstAppendDates::PerMessage(HashMap::new())),
         }
     }
 
@@ -622,14 +640,9 @@ impl TextAppends {
         let JournalEntry::HistoryMutated(mutation) = record.entry else {
             unreachable!()
         };
+        let date = self.start_date(seq, record.timestamp_ms, mutation.messages.len());
         for mut message in mutation.messages {
-            let mut date = record.timestamp_ms;
-            if let Some(dates) = &mut self.first_dates {
-                let (first_seq, first_date) = *dates.entry(message.id).or_insert((seq, date));
-                if first_seq <= seq {
-                    date = first_date;
-                }
-            }
+            let date = self.first_date(message.id, date);
             if let Some(text) = self.state.take_staged_text(&mut message.parts[0]) {
                 push(CompactTextRow {
                     message_id: message.id,
@@ -641,30 +654,126 @@ impl TextAppends {
             }
         }
     }
+
+    fn admit_append(
+        &mut self,
+        remaining: &mut Option<usize>,
+        count: usize,
+        rows: impl FnOnce() -> Option<usize>,
+    ) -> bool {
+        let Some(before) = *remaining else {
+            return false;
+        };
+        let after = rows().and_then(|rows| before.checked_sub(rows));
+        if before == count && after == Some(0) {
+            // This one append owns the entire row budget. All its rows
+            // share a timestamp, including duplicate or hidden IDs.
+            // A later nonempty append still fails the checked row count.
+            self.first_dates = None;
+        }
+        *remaining = after;
+        after.is_some()
+    }
+
+    fn start_date(&mut self, seq: NonZeroU64, time: i64, rows: usize) -> AppendDate {
+        let record = (seq, time);
+        let group = if rows != 0
+            && let Some(FirstAppendDates::Grouped { stamps, .. }) = &mut self.first_dates
+        {
+            // The remaining row budget is checked before starting a nonempty
+            // append: even a different staged record consumes at least one.
+            let index = u16::try_from(stamps.len()).expect("bounded staged text rows");
+            stamps.push(record);
+            index
+        } else {
+            0
+        };
+        AppendDate { record, group }
+    }
+
+    fn first_date(&mut self, id: MessageId, date: AppendDate) -> i64 {
+        let first = match &mut self.first_dates {
+            None => date.record,
+            Some(FirstAppendDates::PerMessage(dates)) => *dates.entry(id).or_insert(date.record),
+            Some(FirstAppendDates::Grouped { dates, stamps }) => {
+                use std::collections::hash_map::Entry;
+                match dates.entry(id) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(date.group);
+                        date.record
+                    }
+                    Entry::Occupied(slot) => stamps[usize::from(*slot.get())],
+                }
+            }
+        };
+        if first.0 <= date.record.0 {
+            first.1
+        } else {
+            date.record.1
+        }
+    }
 }
 
 // The writer's row count is only a hint. Validate the actual records through
 // physical EOF and retry normal causal replay if the shape changed.
 fn collect_text_appends(
     count: usize,
+    batches: usize,
     share: &mut dyn FnMut(usize, &mut CompactTextRow),
     scan: impl FnOnce(&mut dyn FnMut(StagedRenderRecord) -> Result<()>) -> Result<()>,
 ) -> Result<Option<Vec<CompactTextRow>>> {
     let mut remaining = Some(count);
     let mut appends = TextAppends::new(true);
+    if (4_096..=usize::from(u16::MAX) + 1).contains(&count) && batches <= 64 {
+        appends.first_dates = Some(FirstAppendDates::Grouped {
+            dates: HashMap::new(),
+            stamps: Vec::with_capacity(batches),
+        });
+    }
     let mut rows = Vec::new();
     scan(&mut |input| {
-        let StagedRenderRecord::Journal(record) = input else {
-            remaining = None;
-            return Ok(());
+        let mut push = |mut row| {
+            share(rows.len(), &mut row);
+            reserve_text_append_tail(&mut rows, count);
+            rows.push(row);
         };
-        remaining = remaining.and_then(|left| left.checked_sub(text_append_len(&record)?));
-        if remaining.is_some() {
-            appends.append(record, |mut row| {
-                share(rows.len(), &mut row);
-                reserve_text_append_tail(&mut rows, count);
-                rows.push(row);
-            });
+        match input {
+            StagedRenderRecord::Journal(record) => {
+                if appends.admit_append(&mut remaining, count, || text_append_len(&record)) {
+                    appends.append(record, push);
+                }
+            }
+            StagedRenderRecord::Text(append) => {
+                let seq = append.session_seq;
+                let timestamp_ms = append.timestamp_ms;
+                let input = append.into_rows();
+                if appends.admit_append(&mut remaining, count, || Some(input.len())) {
+                    let date = appends.start_date(seq, timestamp_ms, input.len());
+                    for StagedTextRow {
+                        id,
+                        role,
+                        phase,
+                        part_id,
+                        scope,
+                        mut text,
+                    } in input
+                    {
+                        let date = appends.first_date(id, date);
+                        if let Some(text) = appends
+                            .state
+                            .take_staged_text_value(part_id, scope, &mut text)
+                        {
+                            push(CompactTextRow {
+                                message_id: id,
+                                timestamp_ms: date,
+                                phase,
+                                role,
+                                text: text.into(),
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     })?;

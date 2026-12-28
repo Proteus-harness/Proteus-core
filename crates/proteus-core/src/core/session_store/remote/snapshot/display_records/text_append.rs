@@ -1,4 +1,4 @@
-//! Private, strictly narrower wire reader for one staged text Append.
+//! Private, strictly narrower wire reader for a staged text Append.
 //! This is not a storage or journal format; rejection always retries the
 //! original JournalRecord decoder on exactly the same complete staged line.
 use super::super::super::plain_history::{OnlyNull, PlainHistoryMessage};
@@ -22,8 +22,7 @@ struct Record {
     _schema_version: u32,
     #[serde(rename = "record_id")]
     _record_id: RecordId,
-    #[serde(rename = "session_seq")]
-    _session_seq: NonZeroU64,
+    session_seq: NonZeroU64,
     timestamp_ms: i64,
     #[serde(rename = "session_id")]
     _session_id: SessionId,
@@ -121,6 +120,7 @@ impl<'de> Deserialize<'de> for Rows {
 }
 
 pub(crate) struct StagedTextAppend {
+    pub(crate) session_seq: NonZeroU64,
     pub(crate) timestamp_ms: i64,
     pub(super) turn_id: Option<TurnId>,
     messages: Vec<PlainHistoryMessage>,
@@ -144,6 +144,7 @@ impl StagedTextAppend {
             return None;
         }
         Some(Self {
+            session_seq: record.session_seq,
             timestamp_ms: record.timestamp_ms,
             turn_id: record.turn_id,
             messages,

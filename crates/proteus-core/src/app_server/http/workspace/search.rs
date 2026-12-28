@@ -123,6 +123,11 @@ pub(super) fn search_until(
     let (entries, truncated) = match listing {
         Some(listing) => {
             let lexical = listing.lexical_directories(canceled)?;
+            let needle = if lexical {
+                AsciiNeedle::select(&terms, listing.search_probe_records())
+            } else {
+                None
+            };
             rank_until(
                 root,
                 &terms,
@@ -130,6 +135,7 @@ pub(super) fn search_until(
                 std::iter::empty,
                 listing.truncated,
                 lexical,
+                needle,
                 canceled,
             )?
         }
@@ -142,6 +148,7 @@ pub(super) fn search_until(
                 || empty_dirs.iter().map(String::as_str),
                 truncated,
                 false,
+                None,
                 canceled,
             )?
         }
@@ -168,6 +175,7 @@ fn rank<'a>(
         || empty_dirs.clone(),
         truncated,
         false,
+        None,
         &|| false,
     )
     .unwrap()
@@ -180,6 +188,7 @@ fn rank_until<'a, F, D>(
     empty_dirs: impl Fn() -> D,
     truncated: bool,
     lexical: bool,
+    needle: Option<AsciiNeedle>,
     canceled: &impl Fn() -> bool,
 ) -> Result<(Vec<WorkspaceEntry>, bool)>
 where
@@ -187,9 +196,15 @@ where
     D: Iterator<Item = &'a str>,
 {
     let mut prefix = RankedPrefix::default();
-    score_candidates(terms, files(), empty_dirs(), lexical, canceled, |row| {
-        prefix.push(row)
-    })?;
+    score_captured(
+        terms,
+        files(),
+        empty_dirs(),
+        lexical,
+        canceled,
+        needle,
+        |row| prefix.push(row),
+    )?;
     let (ranked, omitted) = prefix.into_descending();
     let (entries, has_more) = classify(root, ranked, truncated, omitted, canceled)?;
     if !omitted || (entries.len() == MAX_RESULTS && has_more) {
@@ -202,9 +217,15 @@ where
     drop(entries);
     check_canceled(canceled)?;
     let mut full = Vec::new();
-    score_candidates(terms, files(), empty_dirs(), lexical, canceled, |row| {
-        full.push(row)
-    })?;
+    score_captured(
+        terms,
+        files(),
+        empty_dirs(),
+        lexical,
+        canceled,
+        needle,
+        |row| full.push(row),
+    )?;
     let mut heap = BinaryHeap::from(full);
     classify(
         root,
@@ -215,28 +236,23 @@ where
     )
 }
 
-fn score_candidates<'a>(
+fn score_captured<'a>(
     terms: &[String],
     files: impl Iterator<Item = &'a str>,
     empty_dirs: impl Iterator<Item = &'a str>,
     lexical: bool,
     canceled: &impl Fn() -> bool,
+    needle: Option<AsciiNeedle>,
     mut admit: impl FnMut(Ranked<'a>),
 ) -> Result<()> {
     // Git lists files, not directories. Score each unique borrowed
     // parent at discovery, reusing the separators needed to find it.
+    let requires_unicode = terms.iter().any(|term| !term.is_ascii());
     let mut directories = HashSet::new();
     let mut ascii_scratch = String::new();
     let mut previous_parent = None;
     let mut previous_path = "";
-    for (index, (path, directory)) in files
-        .map(|path| (path, false))
-        .chain(empty_dirs.map(|path| (path, true)))
-        .enumerate()
-    {
-        if index % 64 == 0 {
-            check_canceled(canceled)?;
-        }
+    let mut score_path = |path: &'a str, directory: bool| {
         let parent_end = path.rfind('/');
         let parent = parent_end.map(|end| &path[..end]);
         let name_start = parent_end.map_or(0, |end| end + 1);
@@ -275,6 +291,7 @@ fn score_candidates<'a>(
                     prefix,
                     component_start,
                     parent_depth,
+                    requires_unicode,
                     &mut ascii_scratch,
                 ) {
                     admit(Ranked {
@@ -289,7 +306,14 @@ fn score_candidates<'a>(
         };
         previous_path = path;
         if (!directory || directories.insert(path))
-            && let Some(score) = score(terms, path, name_start, depth, &mut ascii_scratch)
+            && let Some(score) = score(
+                terms,
+                path,
+                name_start,
+                depth,
+                requires_unicode,
+                &mut ascii_scratch,
+            )
         {
             admit(Ranked {
                 score,
@@ -297,8 +321,95 @@ fn score_candidates<'a>(
                 directory,
             });
         }
+    };
+    let mut paths = files
+        .map(|path| (path, false))
+        .chain(empty_dirs.map(|path| (path, true)))
+        .enumerate();
+    if let Some(byte) = needle {
+        let (mut tried, mut possible) = (0_u8, 0_u8);
+        for (index, (path, directory)) in paths.by_ref() {
+            if index % 64 == 0 {
+                check_canceled(canceled)?;
+            }
+            tried += 1;
+            if path.len() > 1024 || byte.might_match(path.as_bytes()) {
+                score_path(path, directory);
+                possible += 1;
+                if possible > 8 {
+                    // Resume at the next original index using the same
+                    // directory state, with no mask probe in a dense suffix.
+                    break;
+                }
+            }
+            // Removing no-match paths leaves the remaining paths sorted.
+            if tried == 32 {
+                (tried, possible) = (0, 0);
+            }
+        }
+    }
+    for (index, (path, directory)) in paths {
+        if index % 64 == 0 {
+            check_canceled(canceled)?;
+        }
+        score_path(path, directory);
     }
     check_canceled(canceled)
+}
+
+#[derive(Clone, Copy)]
+struct AsciiNeedle {
+    byte: u8,
+    word: u64,
+}
+
+impl AsciiNeedle {
+    fn select<'a>(terms: &[String], records: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        // Require a small bounded prefix that confirms this is a sparse
+        // query, not a dense scan. A missing byte is proof only for an
+        // individual path, never a claim about later paths.
+        let byte = *terms.first()?.as_bytes().first()?;
+        let needle = Self::new(byte.is_ascii().then_some(byte)?);
+        let (mut rows, mut possible) = (0_u8, 0_u8);
+        for path in records.take(32) {
+            if path.len() > 1024 {
+                return None;
+            }
+            rows += 1;
+            possible += u8::from(needle.might_match(path));
+            if possible > 8 {
+                return None;
+            }
+        }
+        (rows == 32).then_some(needle)
+    }
+
+    fn new(byte: u8) -> Self {
+        // ASCII case pairs differ by 0x20. Other aliases can only keep a
+        // candidate on the unchanged scorer, never reject a real match.
+        let byte = byte | 0x20;
+        Self {
+            byte,
+            word: u64::from_ne_bytes([byte; 8]),
+        }
+    }
+
+    fn might_match(self, path: &[u8]) -> bool {
+        const HIGH: u64 = u64::from_ne_bytes([0x80; 8]);
+        const ONES: u64 = u64::from_ne_bytes([1; 8]);
+        const FOLD: u64 = u64::from_ne_bytes([0x20; 8]);
+        let (words, tail) = path.as_chunks::<8>();
+        for &bytes in words {
+            let word = u64::from_ne_bytes(bytes);
+            let x = (word | FOLD) ^ self.word;
+            // Retain every Unicode path for the existing Unicode fold.
+            if word & HIGH != 0 || x.wrapping_sub(ONES) & !x & HIGH != 0 {
+                return true;
+            }
+        }
+        tail.iter()
+            .any(|&byte| !byte.is_ascii() || byte | 0x20 == self.byte)
+    }
 }
 
 fn classify<'a>(
@@ -455,12 +566,18 @@ fn score(
     path: &str,
     mut name_start: usize,
     depth: i64,
+    requires_unicode: bool,
     ascii_scratch: &mut String,
 ) -> Option<i64> {
     let folded;
-    let lower = if ascii_without_uppercase(path.as_bytes()) {
+    let lower = if !requires_unicode && ascii_without_uppercase(path.as_bytes()) {
         path
     } else if path.is_ascii() {
+        // An ASCII path stays ASCII under lowercasing. It cannot contain
+        // the required non-ASCII scalar, even as a scattered match.
+        if requires_unicode {
+            return None;
+        }
         // ASCII case folding preserves byte offsets. Reuse storage across
         // files and parent candidates without changing Unicode case mapping.
         ascii_scratch.clear();
@@ -584,6 +701,7 @@ mod tests {
             path,
             path.rfind('/').map_or(0, |index| index + 1),
             path.matches('/').count() as i64,
+            terms.iter().any(|term| !term.is_ascii()),
             &mut String::new(),
         )
     }
@@ -607,12 +725,13 @@ mod tests {
             let terms = terms(query);
             let collect = |lexical| {
                 let mut scores = Vec::new();
-                score_candidates(
+                score_captured(
                     &terms,
                     paths.into_iter(),
                     std::iter::empty(),
                     lexical,
                     &|| false,
+                    None,
                     |score| scores.push(score),
                 )
                 .unwrap();
@@ -632,12 +751,13 @@ mod tests {
             let mut baseline = Vec::new();
             let mut prefix = RankedPrefix::default();
             let mut peak = 0;
-            score_candidates(
+            score_captured(
                 &query,
                 paths().map(|n| names[n].as_str()),
                 std::iter::empty(),
                 false,
                 &|| false,
+                None,
                 |row| {
                     baseline.push(row);
                     prefix.push(row);
@@ -695,6 +815,7 @@ mod tests {
             std::iter::empty,
             false,
             false,
+            None,
             &|| scans.get() == 2,
         );
         assert_eq!(scans.get(), 2);
@@ -973,6 +1094,17 @@ mod tests {
             }
             bytes[offset] = b';';
         }
+    }
+
+    #[test]
+    fn unicode_terms_reject_only_paths_that_cannot_supply_them() {
+        assert_eq!(score(&terms("file 界"), "src/FILE.rs"), None);
+        assert_eq!(score(&terms("file 界"), "src/FILE-界.rs"), Some(4999));
+        assert_eq!(score(&terms("İ"), "src/I.rs"), None);
+        assert_eq!(score(&terms("İ"), "src/İ.rs"), Some(2999));
+        // Normalize the query before classifying it: Kelvin sign becomes 'k'.
+        assert_eq!(score(&terms("K"), "src/K.rs"), Some(2999));
+        assert_eq!(score(&terms("K"), "src/K.rs"), Some(2999));
     }
 
     #[test]

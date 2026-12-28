@@ -41,8 +41,10 @@ impl ImageStore {
             input.text.len() <= 256 * 1024,
             "user message exceeds 256 KiB"
         );
+        // The accepted body is kept verbatim. A visible scalar already proves
+        // the text is nonempty, without scanning any trailing padding.
         ensure!(
-            !input.images.is_empty() || !input.text.trim().is_empty(),
+            !input.images.is_empty() || !input.text.trim_start().is_empty(),
             "user message is empty"
         );
         ensure!(

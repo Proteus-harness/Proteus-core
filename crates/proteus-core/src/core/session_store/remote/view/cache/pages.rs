@@ -2,7 +2,7 @@
 use proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore, read_content};
+use super::{PAGE_ROWS, RemoteCacheSource, RemoteSessionStore};
 use crate::{
     core::session_store::remote::plain_history::PlainHistoryMessage, json_size::encoded_len,
 };
@@ -55,7 +55,7 @@ impl Section {
     fn read_start(&self, start: usize) -> Option<(usize, usize, &[PackRef])> {
         let in_unpacked_tail = start >= self.rows.saturating_sub(PAGE_ROWS);
         if !in_unpacked_tail && start < self.rows / 2 {
-            return Some((0, 0, &self.packs));
+            return self.read_unpacked_forward(start);
         }
 
         // Scrollback usually starts just below the live window. Cap the
@@ -73,7 +73,7 @@ impl Section {
                 offset <= start
             })
         else {
-            return Some((0, 0, &self.packs));
+            return self.read_unpacked_forward(start);
         };
         let mut index = self.pages.len() - 1 - distance;
         if in_unpacked_tail {
@@ -96,6 +96,25 @@ impl Section {
             index = pack.first;
         }
         Some((index, offset, spans))
+    }
+
+    fn read_unpacked_forward(&self, start: usize) -> Option<(usize, usize, &[PackRef])> {
+        if start < 128 * PAGE_ROWS || !self.packs.is_empty() {
+            return Some((0, 0, &self.packs));
+        }
+        // No physical object preceding this seek may overlap its requested
+        // rows. Find the first leaf directly without per-object dispatch.
+        let mut offset = 0;
+        let index = self.pages.iter().position(|page| {
+            let end = offset + page.rows;
+            if end > start {
+                true
+            } else {
+                offset = end;
+                false
+            }
+        })?;
+        Some((index, offset, &[]))
     }
 
     /// A page sealed by either budget must keep its original reference.
@@ -387,17 +406,50 @@ pub(in crate::core::session_store::remote::view) fn append_transcript(
     section: Section,
     added: &[super::AppTranscriptMessage],
 ) -> Option<Section> {
-    append_section(store, source, section, added, appended_transcript_value)
+    append_section_with_size(
+        store,
+        source,
+        section,
+        added,
+        |row| transcript_append_bytes(row, SESSION_STORAGE_MAX_CACHE_BYTES),
+        appended_transcript_value,
+    )
 }
 
-/// Existing complete pages are immutable; only a bounded partial tail is read.
+fn transcript_append_bytes(row: &super::AppTranscriptMessage, budget: usize) -> Option<usize> {
+    // The same exact count used for the transcript window can measure the
+    // already typed rows here. This does not read a claimed leaf length:
+    // the selected page is still decoded, measured, encoded and written.
+    super::super::full_transcript_row_bytes(row, budget)
+}
+
+#[cfg(test)]
 pub(in crate::core::session_store::remote::view) fn append_section<
     T: Serialize + DeserializeOwned,
 >(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
+    section: Section,
+    added: &[T],
+    old_value: impl Fn(T) -> Option<serde_json::Value>,
+) -> Option<Section> {
+    append_section_with_size(
+        store,
+        source,
+        section,
+        added,
+        |row| encoded_len(row, SESSION_STORAGE_MAX_CACHE_BYTES),
+        old_value,
+    )
+}
+
+/// Existing complete pages are immutable; only a bounded partial tail is read.
+fn append_section_with_size<T: Serialize + DeserializeOwned>(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
     mut section: Section,
     added: &[T],
+    measure_row: impl Fn(&T) -> Option<usize>,
     old_value: impl Fn(T) -> Option<serde_json::Value>,
 ) -> Option<Section> {
     if !valid_section(&section) {
@@ -408,7 +460,8 @@ pub(in crate::core::session_store::remote::view) fn append_section<
     }
     let rows = section.rows.checked_add(added.len())?;
     let partial: Vec<T> = if let Some(page) = section.take_partial_tail() {
-        let values: Vec<T> = read_content(store, &page.hash)?;
+        let body = super::read_content_value_with_hint(store, &page.hash, Some(page.bytes))?;
+        let values: Vec<T> = serde_json::from_value(body).ok()?;
         if values.len() != page.rows {
             return None;
         }
@@ -418,8 +471,6 @@ pub(in crate::core::session_store::remote::view) fn append_section<
     };
     // Move decoded old rows through the writer so each one can retire after
     // encoding. Borrow the caller's new rows without cloning their payloads.
-    #[derive(Serialize)]
-    #[serde(untagged)]
     enum AppendRow<'a, T> {
         Old(T),
         New(&'a T),
@@ -432,7 +483,13 @@ pub(in crate::core::session_store::remote::view) fn append_section<
             .into_iter()
             .map(AppendRow::Old)
             .chain(added.iter().map(AppendRow::New))
-            .map(measure),
+            .map(|row| {
+                let bytes = match &row {
+                    AppendRow::Old(old) => measure_row(old),
+                    AppendRow::New(new) => measure_row(new),
+                }?;
+                Some((row, bytes))
+            }),
         &mut section,
         rows.saturating_sub(PAGE_ROWS),
         &|| false,
@@ -634,7 +691,11 @@ fn visit_section_pages<T: DeserializeOwned>(
             let (leaf, bodies) = match pack {
                 Some(pack) => (None, pack.read(store, pages)?),
                 None => (
-                    Some(super::read_content_value(store, &pages[0].hash)?),
+                    Some(super::read_content_value_with_hint(
+                        store,
+                        &pages[0].hash,
+                        Some(pages[0].bytes),
+                    )?),
                     Vec::new(),
                 ),
             };
@@ -712,6 +773,60 @@ mod read_start_tests {
         assert_eq!(value["text"].as_str().unwrap().as_ptr(), owner);
         assert_eq!(value["tool"]["result"].as_str().unwrap().as_ptr(), result);
         assert_eq!(serde_json::to_vec(&value).unwrap(), expected);
+    }
+
+    #[test]
+    fn appended_transcript_sizes_match_the_serializer_and_budget() {
+        use serde_json::json;
+        let explicit = [
+            "plain α".repeat(17_000),
+            "\n".repeat(24_000),
+            "\0\\\"🦀".repeat(17_000),
+        ]
+        .concat();
+        for (text, result) in [
+            ("ordinary".to_owned(), None),
+            ("x".repeat(64 * 1024 - 1), Some(String::new())),
+            (explicit.clone(), None),
+            ("\t".repeat(14), Some(explicit.clone())),
+            (explicit.clone(), Some(explicit.clone())),
+        ] {
+            let row: super::super::AppTranscriptMessage = serde_json::from_value(json!({
+                "message_id": null, "timestamp_ms": i64::MIN, "phase": "final_answer",
+                "role": "assistant", "text": text, "images": [], "streaming": false,
+                "tool": {"name":"read_file", "call_id":"k", "args":{"a":[null, -0.0, "🦀"]},
+                    "effective_args": null, "status": "done", "result": result,
+                    "metadata":{"λ":[u64::MAX, "result\n"]}},
+                "subagent": null, "turn_metrics":{"models":[],"output_tokens":null,"elapsed_ms":null}
+            })).unwrap();
+            let exact = serde_json::to_vec(&row).unwrap().len();
+            for limit in [
+                0,
+                128,
+                exact - 1,
+                exact,
+                exact + 1,
+                SESSION_STORAGE_MAX_CACHE_BYTES,
+            ] {
+                assert_eq!(
+                    transcript_append_bytes(&row, limit),
+                    encoded_len(&row, limit)
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                let mut row = row;
+                row.images.push(proteus_contracts::domain::ImageRef {
+                    id: "broken".into(),
+                    name: "broken".into(),
+                    mime_type: "image/png".into(),
+                    path: std::ffi::OsString::from_vec(vec![0xff]).into(),
+                });
+                assert!(encoded_len(&row, SESSION_STORAGE_MAX_CACHE_BYTES).is_none());
+                assert!(transcript_append_bytes(&row, SESSION_STORAGE_MAX_CACHE_BYTES).is_none());
+            }
+        }
     }
 
     #[test]
@@ -872,6 +987,46 @@ mod read_start_tests {
         ] {
             let (index, offset, packs) = section.read_start(row).unwrap();
             assert_eq!((index, offset, packs.len()), expected);
+        }
+    }
+
+    #[test]
+    fn deep_forward_seek_keeps_the_packed_plan_and_skips_unpacked_prefix() {
+        let pages = (0..1_400)
+            .map(|_| PageRef {
+                hash: "a".repeat(64),
+                rows: PAGE_ROWS,
+                bytes: 256,
+            })
+            .collect();
+        let mut section = Section {
+            rows: 1_400 * PAGE_ROWS,
+            pages,
+            packs: vec![PackRef {
+                first: 220,
+                count: 4,
+                hash: "b".repeat(64),
+            }],
+        };
+        assert!(valid_section(&section));
+        for (row, expected) in [
+            (0, (0, 0, 1)),
+            (11_111, (0, 0, 1)),
+            (45_005, (0, 0, 1)),
+            (69_999, (1_399, 69_950, 0)),
+        ] {
+            let (index, offset, spans) = section.read_start(row).unwrap();
+            assert_eq!((index, offset, spans.len()), expected);
+        }
+        section.packs.clear();
+        for (row, expected) in [
+            (11_111, (222, 11_100)),
+            (45_005, (900, 45_000)),
+            (69_999, (1_399, 69_950)),
+        ] {
+            let (index, offset, spans) = section.read_start(row).unwrap();
+            assert!(spans.is_empty());
+            assert_eq!((index, offset), expected);
         }
     }
 

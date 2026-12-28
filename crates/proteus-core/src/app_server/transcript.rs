@@ -420,7 +420,11 @@ fn append_owned_transcript_tool_result(
     let selected = match &mut result.error {
         Some(error) if !error.is_empty() => Some(error),
         _ if !result.output.is_empty() => Some(&mut result.output),
-        _ => None,
+        _ => match result.content.as_mut_slice() {
+            // A single nonempty structured text item formats verbatim.
+            [crate::domain::ToolContent::Text { text }] if !text.is_empty() => Some(text),
+            _ => None,
+        },
     };
     // Match the borrowed result's capacity as well as its contents.
     let result_text = match selected {
@@ -801,6 +805,66 @@ mod tests {
                 unreachable!("fixture payload");
             };
             assert_eq!(text.len(), text.capacity());
+        }
+    }
+
+    #[test]
+    fn owned_tool_card_reuses_only_a_tight_singleton_text_body() {
+        use crate::domain::ToolContent;
+
+        let payload = " · Пример 🌱\n".repeat(12_000);
+        for (kind, with_call) in (0..7).flat_map(|kind| [(kind, true), (kind, false)]) {
+            let mut text = payload.clone();
+            if kind == 1 {
+                text.reserve(20_000);
+            } else if kind == 2 {
+                text.clear();
+            }
+            let original = text.as_ptr();
+            let mut result = ToolResult::ok("structured".into(), "")
+                .with_content(vec![ToolContent::Text { text }])
+                .with_metadata(json!({"detail": "kept"}));
+            match kind {
+                3 => result.content.push(ToolContent::Text {
+                    text: "tail".into(),
+                }),
+                4 => result.output = "override".to_owned(),
+                5 => result.error = Some("failure overrides".to_owned()),
+                6 => result.content.insert(
+                    0,
+                    ToolContent::Json {
+                        value: json!({"a": 1}),
+                    },
+                ),
+                _ => {}
+            }
+            let expected = result.text_or_status();
+            let make = || {
+                let mut rows = TranscriptRows::default();
+                if with_call {
+                    let call = ToolCall::new("structured", "read_file", Value::Null);
+                    rows.push(requested_tool_row(&call, None, None));
+                }
+                rows
+            };
+            let mut borrowed = make();
+            append_transcript_tool_result(&mut borrowed, &result, Some(5));
+            let mut owned = make();
+            append_owned_transcript_tool_result(&mut owned, &mut result, Some(5));
+            assert_eq!(
+                serde_json::to_vec(&borrowed.rows).unwrap(),
+                serde_json::to_vec(&owned.rows).unwrap(),
+            );
+            let body = owned.rows[0]
+                .tool
+                .as_ref()
+                .unwrap()
+                .result
+                .as_ref()
+                .unwrap();
+            assert_eq!(body, &expected);
+            assert_eq!(body.capacity(), expected.capacity());
+            assert_eq!(body.as_ptr() == original, kind == 0);
         }
     }
 

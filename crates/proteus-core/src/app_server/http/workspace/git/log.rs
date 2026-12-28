@@ -124,8 +124,15 @@ fn encode_log(
 }
 
 fn log_records(text: &str) -> impl Iterator<Item = [&str; FIELDS]> {
-    // Keep split's final field, including an empty one. Ignore only short groups.
-    let mut fields = text.split('\0');
+    // The capture is already UTF-8; a NUL byte always separates complete
+    // scalars. Keep split's final field, including the empty terminal field.
+    let mut fields = memchr::memchr_iter(0, text.as_bytes())
+        .chain(std::iter::once(text.len()))
+        .scan(0, move |start, end| {
+            let field = &text[*start..end];
+            *start = end + 1;
+            Some(field)
+        });
     std::iter::from_fn(move || super::take_fields(&mut fields))
 }
 

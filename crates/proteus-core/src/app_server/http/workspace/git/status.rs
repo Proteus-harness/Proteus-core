@@ -341,15 +341,9 @@ fn parse_status<T>(
         }
         let (path, original, staged, unstaged, index) = match record.as_bytes().first() {
             Some(b'1') => {
-                let fields = status_fields::<9>(record)?;
-                let (staged, unstaged) = states(fields[1])?;
-                (
-                    fields[8],
-                    None,
-                    staged,
-                    unstaged,
-                    Index::Normal(fields[4], fields[7]),
-                )
+                let (xy, mode, oid, path) = normal_fields(record)?;
+                let (staged, unstaged) = states(xy)?;
+                (path, None, staged, unstaged, Index::Normal(mode, oid))
             }
             Some(b'2') => {
                 let fields = status_fields::<10>(record)?;
@@ -412,6 +406,31 @@ fn parse_status<T>(
         }
     }
     Ok((scan, count))
+}
+
+fn normal_fields(record: &str) -> anyhow::Result<(&str, &str, &str, &str)> {
+    const SEPARATORS: [usize; 8] = [1, 4, 9, 16, 23, 30, 71, 112];
+    // The first eight spaces in an ordinary tracked record delimit its
+    // fields. Prove the complete prefix shape before borrowing fixed ranges;
+    // other widths and unusual fields use the original parser.
+    if let Some(header) = record.as_bytes().first_chunk::<113>()
+        && SEPARATORS.iter().all(|&i| header[i] == b' ')
+        && header
+            .iter()
+            .fold(0u8, |spaces, &b| spaces + u8::from(b == b' '))
+            == 8
+    {
+        // Both sides of every proved ASCII separator are UTF-8 boundaries.
+        return Ok((
+            &record[2..4],
+            &record[17..23],
+            &record[72..112],
+            &record[113..],
+        ));
+    }
+
+    let fields = status_fields::<9>(record)?;
+    Ok((fields[1], fields[4], fields[7], fields[8]))
 }
 
 fn status_fields<const N: usize>(record: &str) -> Result<[&str; N]> {
@@ -515,6 +534,29 @@ mod tests {
     }
 
     #[test]
+    fn normal_git_fields_keep_literal_boundaries_and_fallback() {
+        let ordinary = format!(
+            "1 M. N... 100644 100644 100644 {} {} path/with spaces 🦀",
+            "a".repeat(40),
+            "b".repeat(40),
+        );
+        let long_ids = ordinary.replace(&"a".repeat(40), &"a".repeat(64));
+        let extra_separator = ordinary.replacen("100644", "10 644", 1);
+        let unicode_field = ordinary.replacen("100644", "λ0644", 1);
+        for record in [ordinary, long_ids, extra_separator, unicode_field] {
+            for end in 0..=record.len() {
+                let Some(prefix) = record.get(..end) else {
+                    continue;
+                };
+                let expected = status_fields::<9>(prefix)
+                    .ok()
+                    .map(|fields| (fields[1], fields[4], fields[7], fields[8]));
+                assert_eq!(normal_fields(prefix).ok(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn derived_git_status_uses_the_captured_commit_when_head_moves() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -603,5 +645,76 @@ mod tests {
         assert_eq!(detached["refs_revision"], detached_refs["refs_revision"]);
         assert_ne!(detached["refs_revision"], full["refs_revision"]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_worktree_counts_match_keyed_join_with_renames_and_late_overrides() {
+    let make = |path: String, unstaged| Change {
+        path,
+        original: None,
+        status: ChangeStatus::Modified,
+        staged: None,
+        unstaged,
+        added: Some(77),
+        deleted: Some(99),
+        revision: None,
+        index: String::new(),
+    };
+
+    let mut rows: Vec<_> = (0..200)
+        .map(|i| make(format!("entry-{i:03}"), None))
+        .collect();
+    rows.push(make("name-�".into(), None));
+    rows.push(make("untracked".into(), Some(ChangeStatus::Untracked)));
+    let mut ordered = Vec::new();
+    for i in 0..200 {
+        if i % 7 != 1 {
+            ordered.extend_from_slice(format!("3\t2\tentry-{i:03}\0").as_bytes());
+            if i % 13 == 0 {
+                ordered.extend_from_slice(format!("-\t-\tentry-{i:03}\0").as_bytes());
+            }
+        }
+    }
+    // Fully consume an ordinary and a lossy rename, and ignore a cut record.
+    ordered.extend_from_slice(b"4\t8\t\0old\0name-\xff\0");
+    let mut reordered = ordered.clone();
+    reordered.extend_from_slice(b"7\t1\tentry-004\0-\t-\tname-\xef\xbf\xbd\0");
+    for input in [&mut ordered, &mut reordered] {
+        input.extend_from_slice(b"99\t88\tentry-009");
+        for truncated in [false, true] {
+            for scramble in [false, true] {
+                if scramble {
+                    rows.swap(7, 8);
+                }
+                let counts = stats::visible_numstat(
+                    input,
+                    truncated,
+                    rows.iter()
+                        .filter(|row| !row.untracked())
+                        .map(|row| row.path.as_str()),
+                );
+                let expected: Vec<_> = rows
+                    .iter()
+                    .map(|row| {
+                        if row.untracked() {
+                            row.added.zip(row.deleted)
+                        } else {
+                            counts.get(row.path.as_str()).copied().flatten()
+                        }
+                    })
+                    .collect();
+                stats::apply_tracked_counts(&mut rows, input, truncated);
+                assert!(
+                    rows.iter()
+                        .map(|row| row.added.zip(row.deleted))
+                        .eq(expected)
+                );
+                if scramble {
+                    rows.swap(7, 8);
+                }
+            }
+        }
     }
 }

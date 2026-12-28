@@ -80,7 +80,17 @@ pub(super) fn append_stage(out: &mut String, mode: &str, oid: &str, number: u8) 
     }
     // Git stage numbers are one digit; reserve for both spaces and the terminator.
     out.reserve(mode.len() + oid.len() + 4);
-    write!(out, "{mode} {oid} {number}\0").expect("write to String");
+    if number < 10 {
+        out.push_str(mode);
+        out.push(' ');
+        out.push_str(oid);
+        out.push(' ');
+        out.push(char::from(b'0' + number));
+        out.push('\0');
+    } else {
+        // Leave wider numbers from the ls-files parser on the same formatter.
+        write!(out, "{mode} {oid} {number}\0").expect("write to String");
+    }
 }
 
 pub(super) fn stages(bytes: &[u8]) -> Option<String> {
@@ -131,4 +141,23 @@ pub(super) fn token(root: &Path, path: &str, head: Option<&str>, index: &str) ->
         Err(_) => return None,
     }
     Some(format!("{:016x}", hash.finish()))
+}
+
+#[cfg(test)]
+#[test]
+fn single_digit_git_stage_record_preserves_the_cached_revision_input() {
+    for mode in ["100644", "000000", "", "résumé"] {
+        for oid in ["", "01ab", "例🦀"] {
+            for number in 0..=u8::MAX {
+                let mut actual = String::from("another stage\0");
+                let mut expected = actual.clone();
+                if mode != "000000" {
+                    use std::fmt::Write;
+                    write!(expected, "{mode} {oid} {number}\0").unwrap();
+                }
+                append_stage(&mut actual, mode, oid, number);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 }

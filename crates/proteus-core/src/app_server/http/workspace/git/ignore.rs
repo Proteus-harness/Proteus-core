@@ -32,10 +32,7 @@ pub(crate) fn ignore(root: &Path, paths: &[String], target: IgnoreTarget) -> Res
     let prefix = prefix(root)?;
     let mut patterns = Vec::with_capacity(paths.len());
     for path in paths {
-        patterns.push(format!(
-            "/{}",
-            escape(&format!("{prefix}{}", pathspec(root, path)?))
-        ));
+        patterns.push(anchored_pattern(&prefix, &pathspec(root, path)?));
     }
     let file = match target {
         IgnoreTarget::Gitignore => toplevel(root)?.join(".gitignore"),
@@ -122,21 +119,45 @@ fn missing_patterns(mut existing: impl BufRead, patterns: &[String]) -> Result<S
     Ok(out)
 }
 
-/// Makes a literal path a gitignore pattern: wildcards, backslashes and a
-/// trailing space are escaped.
-fn escape(path: &str) -> String {
-    let mut escaped = String::with_capacity(path.len());
-    for c in path.chars() {
-        if matches!(c, '\\' | '*' | '?' | '[') {
-            escaped.push('\\');
+/// Write the anchored literal rule without building the concatenated path
+/// or a second escaped string. Both fragments are already UTF-8.
+fn anchored_pattern(prefix: &str, path: &str) -> String {
+    let trailing_space = path.as_bytes().last().or_else(|| prefix.as_bytes().last()) == Some(&b' ');
+    let special = |byte| matches!(byte, b'\\' | b'*' | b'?' | b'[');
+    let escapes = prefix
+        .bytes()
+        .chain(path.bytes())
+        .filter(|&byte| special(byte))
+        .count();
+    let mut pattern = String::with_capacity(
+        1 + prefix.len() + path.len() + escapes + usize::from(trailing_space),
+    );
+    pattern.push('/');
+    if escapes == 0 {
+        pattern.push_str(prefix);
+        pattern.push_str(path);
+    } else {
+        for part in [prefix, path] {
+            for scalar in part.chars() {
+                if matches!(scalar, '\\' | '*' | '?' | '[') {
+                    pattern.push('\\');
+                }
+                pattern.push(scalar);
+            }
         }
-        escaped.push(c);
     }
-    if escaped.ends_with(' ') {
-        escaped.pop();
-        escaped.push_str("\\ ");
+    if trailing_space {
+        pattern.pop();
+        pattern.push_str("\\ ");
     }
-    escaped
+    pattern
+}
+
+#[test]
+fn anchored_ignore_pattern_escapes_both_fragments_and_only_the_final_space() {
+    assert_eq!(anchored_pattern("s[🧪]/", "*?\\x  "), r"/s\[🧪]/\*\?\\x \ ");
+    assert_eq!(anchored_pattern("space ", ""), r"/space\ ");
+    assert_eq!(anchored_pattern("space ", "/child\t"), "/space /child\t");
 }
 
 #[cfg(all(test, unix))]

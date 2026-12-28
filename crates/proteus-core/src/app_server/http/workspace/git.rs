@@ -36,10 +36,75 @@ use command::{os, read, run};
 fn compact_display_text(bytes: Vec<u8>) -> String {
     let mut text = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+        Err(error) => lossy_display_text(error),
     };
     text.shrink_to_fit();
     text
+}
+
+#[cold]
+fn lossy_display_text(error: std::string::FromUtf8Error) -> String {
+    const MIN_VALID_PREFIX: usize = 128 * 1024;
+    const MAX_SUFFIX: usize = 4 * 1024;
+    let invalid = error.utf8_error();
+    let start = invalid.valid_up_to();
+    let bytes = error.into_bytes();
+    let suffix = bytes.len() - start;
+    let bytes = if start >= MIN_VALID_PREFIX && suffix <= MAX_SUFFIX {
+        let end = start + invalid.error_len().unwrap_or(suffix);
+        match reuse_single_lossy_suffix(bytes, start, end) {
+            Ok(text) => return text,
+            Err(bytes) => bytes,
+        }
+    } else {
+        bytes
+    };
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn reuse_single_lossy_suffix(
+    mut bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+) -> Result<String, Vec<u8>> {
+    // The standard validator gives a valid prefix and the length of the
+    // first malformed sequence (max three bytes, including an incomplete
+    // final sequence). A wholly valid suffix needs exactly one replacement.
+    const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+    let len = bytes.len();
+    let extra = REPLACEMENT.len() - (end - start);
+    if extra > bytes.capacity() - len || std::str::from_utf8(&bytes[end..]).is_err() {
+        return Err(bytes);
+    }
+    // Do not allocate a second large UTF-8 string while the Git output
+    // buffer is still live. Only the short suffix can move.
+    bytes.resize(len + extra, 0);
+    bytes.copy_within(end..len, start + REPLACEMENT.len());
+    bytes[start..start + REPLACEMENT.len()].copy_from_slice(REPLACEMENT);
+    Ok(String::from_utf8(bytes).expect("valid prefix, replacement and checked suffix"))
+}
+
+#[cfg(test)]
+#[test]
+fn git_lossy_display_reuses_only_a_proved_late_replacement() {
+    for suffix in [
+        &[0xff, b'x', 0, b'\n'][..],
+        &[0xe0, 0xa0, b'x'][..],
+        &[0xf0, 0x90, 0x80][..],
+        &[0xff, b'x', 0xff, b'z'][..],
+        &b"ordinary\0text"[..],
+    ] {
+        for slack in [0, 1, 2, 8, 8192] {
+            let prefix = 140_000;
+            let mut bytes = Vec::with_capacity(prefix + suffix.len() + slack);
+            bytes.resize(prefix, b'x');
+            bytes.extend_from_slice(suffix);
+            let expected = String::from_utf8_lossy(&bytes).into_owned();
+            let text = compact_display_text(bytes);
+            assert_eq!(text, expected);
+            assert_eq!(text.len(), text.capacity());
+        }
+    }
 }
 
 fn repository(root: &Path) -> Result<bool> {
@@ -182,6 +247,13 @@ impl VisibleFiles {
         complete_records(&self.bytes).filter_map(|path| std::str::from_utf8(path).ok())
     }
 
+    // Bound raw bytes, not decoded paths: malformed UTF-8, empty records,
+    // and unterminated path names cannot force an additional listing scan.
+    pub(super) fn search_probe_records(&self) -> impl Iterator<Item = &[u8]> {
+        const MAX_PROBE_BYTES: usize = 32 * 1024;
+        complete_records(&self.bytes[..self.bytes.len().min(MAX_PROBE_BYTES)])
+    }
+
     pub(super) fn lexical_directories(&self, canceled: &impl Fn() -> bool) -> Result<bool> {
         // Small or mostly flat listings don't build much directory state.
         if self.bytes.len() < 64 * 1024 {
@@ -270,6 +342,37 @@ mod visible_path_tests {
             .flat_map(|i| format!("ordinary-client-file-{i:05}.rs\0").into_bytes())
             .collect();
         assert!(!ranked(flat).lexical_directories(&|| false).unwrap());
+    }
+
+    #[test]
+    fn search_probe_bounds_raw_bytes_before_decoding_or_completing_a_cut_row() {
+        const CAP: usize = 32 * 1024;
+        for truncated in [false, true] {
+            let prefix = b"\0valid/prefix.rs\0invalid/\xff\0";
+            let edge = b"last-complete\0";
+            let mut bytes = prefix.to_vec();
+            bytes.resize(CAP - edge.len() - 1, 0);
+            bytes.extend_from_slice(edge);
+            bytes.extend_from_slice(b"crosses-the-cap\0only-after-cap.rs\0unfinished");
+            let listing = VisibleFiles { bytes, truncated };
+            assert_eq!(
+                listing.search_probe_records().collect::<Vec<_>>(),
+                [
+                    b"valid/prefix.rs".as_slice(),
+                    b"invalid/\xff",
+                    b"last-complete"
+                ],
+            );
+            assert_eq!(
+                listing.paths().collect::<Vec<_>>(),
+                [
+                    "valid/prefix.rs",
+                    "last-complete",
+                    "crosses-the-cap",
+                    "only-after-cap.rs"
+                ],
+            );
+        }
     }
 
     #[test]

@@ -104,12 +104,20 @@ impl PrefixIdentities {
         rows: impl Iterator<Item = (MessageId, PartId)>,
     ) -> Self {
         let mut prefix = Self::default();
-        prefix.visit_turn(turn, false);
-        for (message, part) in rows {
-            prefix.messages.insert(message);
-            prefix.parts.insert(part, true);
-        }
+        prefix.visit_staged_text(turn, rows);
         prefix
+    }
+
+    pub(in crate::core::session_store::remote) fn visit_staged_text(
+        &mut self,
+        turn: Option<TurnId>,
+        rows: impl Iterator<Item = (MessageId, PartId)>,
+    ) {
+        self.visit_turn(turn, false);
+        for (message, part) in rows {
+            self.messages.insert(message);
+            self.parts.insert(part, true);
+        }
     }
 
     // Only the prefix owns these variable-length IDs. Probing a suffix must

@@ -1166,6 +1166,73 @@ fn delayed_root_tool_feedback_follows_reasoning_inserts_and_latest_duplicate() {
 }
 
 #[test]
+fn reasoning_shift_preserves_dense_and_sparse_root_tool_positions() {
+    for (rows, cadence, keys) in [(512, 1, 512), (512, 23, 512), (512, 1, 4)] {
+        let mut progress = TurnProgress::default();
+        let key = |i| format!("call-{}", i % keys);
+        for i in 0..rows {
+            apply(&mut progress, delta_for(i as u128 + 1, "text"));
+            if i % cadence == 0 {
+                apply(
+                    &mut progress,
+                    Event::ToolCallRequested {
+                        call: ToolCall::new(key(i), "read_file", json!({"n": i})),
+                        parent_call_id: None,
+                    },
+                );
+            }
+        }
+        apply(
+            &mut progress,
+            Event::ToolCallResolved {
+                call: ToolCall::new(key(0), "read_file", json!({"primed": true})),
+            },
+        );
+        let check = |p: &TurnProgress| {
+            let mut expected = std::collections::HashMap::new();
+            index_root_tools(&mut expected, &p.messages, 0);
+            assert_eq!(p.root_tool_rows.as_ref(), Some(&expected));
+        };
+        check(&progress);
+        for index in [8, rows - 2, 18, rows - 1] {
+            let message_id = uuid::Uuid::from_u128(index as u128 + 1);
+            apply(
+                &mut progress,
+                Event::AssistantReasoningTextDelta {
+                    message_id,
+                    offset: 0,
+                    text: "late".into(),
+                },
+            );
+            check(&progress);
+            apply(
+                &mut progress,
+                Event::ToolCallResolved {
+                    call: ToolCall::new(key(0), "read_file", json!({"updated": index})),
+                },
+            );
+            let displayed = progress
+                .messages
+                .iter()
+                .rfind(|row| row.tool.as_ref().is_some_and(|tool| tool.call_id == key(0)))
+                .unwrap();
+            assert_eq!(
+                displayed.tool.as_ref().unwrap().effective_args,
+                Some(json!({"updated": index}))
+            );
+            apply(
+                &mut progress,
+                Event::AssistantReasoningMessageCompleted {
+                    message_id,
+                    text: String::new(),
+                },
+            );
+            check(&progress);
+        }
+    }
+}
+
+#[test]
 fn single_late_stream_clears_without_changing_other_row_flags() {
     let mut progress = TurnProgress::default();
     for id in 1..=2_000 {
@@ -1341,4 +1408,35 @@ fn recent_tool_feedback_does_not_index_all_old_cards() {
             .as_deref(),
         Some("late old feedback")
     );
+}
+
+#[test]
+fn late_streaming_span_stays_bounded_through_reasoning_removal_and_tool_boundary() {
+    let mut progress = TurnProgress::default();
+    let id = uuid::Uuid::from_u128;
+    for n in 1..=640 {
+        progress.update_text(id(n), None, None, "base", 5);
+    }
+    progress.update_reasoning(id(1), None, "earlier note", 5);
+    for n in [16, 11] {
+        progress.update_text(id(n), None, Some(4), " live", 5);
+    }
+    assert_eq!(progress.streaming_rows.start, 11);
+    assert_eq!(progress.streaming_rows.end, 17);
+    progress.update_reasoning(id(1), None, " ", 5);
+    assert_eq!(progress.streaming_rows.start, 10);
+    assert_eq!(progress.streaming_rows.end, 16);
+    assert!(progress.messages[10].streaming);
+    assert!(progress.messages[15].streaming);
+    assert_eq!(progress.messages.len(), 640);
+
+    apply(
+        &mut progress,
+        Event::ToolCallRequested {
+            call: ToolCall::new("after-late-text", "read_file", json!({})),
+            parent_call_id: None,
+        },
+    );
+    assert!(progress.messages.iter().all(|row| !row.streaming));
+    assert_eq!(progress.streaming_rows.end, 0);
 }

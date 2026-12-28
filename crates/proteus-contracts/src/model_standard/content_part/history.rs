@@ -270,6 +270,15 @@ fn wide_scalar_object_bytes(fields: &serde_json::Map<String, Value>) -> Option<u
 }
 
 fn tool_content_bytes(item: &ToolContent) -> usize {
+    // ToolContent::Text always writes the tagged object and one required
+    // string. Reuse the bounded escape counter for the usual short item.
+    if let ToolContent::Text { text } = item
+        && text.len() <= 256
+    {
+        return br#"{"type":"text","text":""}"#.len()
+            + text.len()
+            + usize::from(json_escape_bytes(text.as_bytes()));
+    }
     // Count field names, tags and quotes by the real serializer with empty
     // strings. Only replace the contents of unconditional string fields;
     // arbitrary JSON and ordinary small results retain the normal path.
@@ -488,6 +497,29 @@ mod exact_size_tests {
                             .then_some(want)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn short_structured_tool_text_keeps_its_exact_tagged_json_size() {
+        assert_eq!(
+            serde_json::to_vec(&ToolContent::Text {
+                text: String::new()
+            })
+            .unwrap(),
+            br#"{"type":"text","text":""}"#
+        );
+        let ascii: String = (0..=127).map(char::from).collect();
+        for atom in ["plain", "多字节🦀\u{2028}", &ascii] {
+            for len in [0, 1, 7, 8, 9, 63, 64, 65, 255, 256, 257, 1_024] {
+                let mut text = atom.repeat(len / atom.len());
+                text.extend(std::iter::repeat_n('a', len - text.len()));
+                let item = ToolContent::Text { text };
+                assert_eq!(
+                    tool_content_bytes(&item),
+                    serde_json::to_vec(&item).unwrap().len()
+                );
             }
         }
     }

@@ -378,7 +378,7 @@ impl Model for ProcessModel {
         self.client
             .model_metadata(
                 crate::contracts::PROCESS_MODEL_ESTIMATE_METHOD,
-                serde_json::to_value(request)?,
+                request_encoding::encode_input_estimate(request)?,
                 "input estimate",
                 |estimate| validation.validate_response(estimate),
             )

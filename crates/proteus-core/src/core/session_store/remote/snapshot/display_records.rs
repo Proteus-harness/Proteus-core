@@ -99,8 +99,7 @@ impl CausalStage {
                     return None;
                 }
                 let mut compact = CHECK_COMPACT && staged_text_shape(mutation);
-                // On the writer-proven first large line, check metadata and
-                // singleton shape during the causal walk already required.
+                // Check candidate metadata during the causal walk already required.
                 // The stock plain-history bit establishes that every part is text.
                 for message in &mutation.messages {
                     if message.parts.len() != 1 {
@@ -208,7 +207,7 @@ pub(in crate::core::session_store::remote) struct DisplayRecordWriter {
     last_line_bytes: u64,
     count: usize,
     causal_stage: Option<CausalStage>,
-    compact_text: bool,
+    compact_text_records: u64,
     saw_large_line: bool,
 }
 
@@ -242,7 +241,7 @@ impl DisplayRecordWriter {
             remaining: MAX_STAGING_BYTES,
             count: 0,
             causal_stage: None,
-            compact_text: false,
+            compact_text_records: 0,
             saw_large_line: false,
             last_line_bytes: 0,
         })
@@ -283,17 +282,21 @@ impl DisplayRecordWriter {
             self.last_line_bytes = before - self.remaining;
             self.saw_large_line |= self.last_line_bytes > MAX_RETAINED_FINAL_SCAN_BYTES as u64;
             if let Some(stage) = &mut self.causal_stage {
-                // A single medium-size text Append can skip the canonical
-                // record owner during rendering too. Do not tie this
-                // decoder choice to the large-line allocation hint.
-                let hint = if self.count == 1
+                // Remember eligible physical slots during the causal walk,
+                // never by probing unsupported lines during replay. This
+                // fixed mask does not grow with the journal.
+                let hint = if self.count <= u64::BITS as usize
+                    && stage.text_append_rows.is_some()
+                    && stage.plain_history
                     && MAX_STAGING_BYTES - self.remaining <= MAX_LARGE_STAGE_HINT_BYTES
                 {
                     stage.note::<true>(record)
                 } else {
                     stage.note::<false>(record)
                 };
-                self.compact_text = hint.unwrap_or(false);
+                if hint == Some(true) {
+                    self.compact_text_records |= 1 << (self.count - 1);
+                }
                 if hint.is_none() {
                     self.causal_stage = None;
                 }
@@ -340,11 +343,12 @@ impl DisplayRecordWriter {
             causal_roots,
             prefix_witness: None,
             tool_result_witnesses: Vec::new(),
-            compact_text_bytes: if self.count == 1 && self.compact_text {
+            compact_text_bytes: if self.count == 1 && self.compact_text_records == 1 {
                 written as usize
             } else {
                 0
             },
+            compact_text_records: self.compact_text_records,
         })
     }
 }
@@ -359,9 +363,42 @@ impl Write for DisplayRecordWriter {
         Ok(written)
     }
 
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        // The serializer usually emits small fragments. A fragment already
+        // fitting in the buffer cannot flush or make a partial disk write.
+        if let Some(remaining) = self.remaining.checked_sub(bytes.len() as u64)
+            && let Some(writer) = &mut self.writer
+            && bytes.len() < writer.capacity() - writer.buffer().len()
+        {
+            writer.write_all(bytes)?;
+            self.remaining = remaining;
+            return Ok(());
+        }
+        write_stage_with_progress(self, bytes)
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.writer.as_mut().expect("active stage").flush()
     }
+}
+
+#[cold]
+#[inline(never)]
+fn write_stage_with_progress(stage: &mut DisplayRecordWriter, bytes: &[u8]) -> io::Result<()> {
+    // A flush or partial write must retain the original per-write accounting,
+    // including however far it got before an error. Use the standard loop.
+    struct Progress<'a>(&'a mut DisplayRecordWriter);
+    impl Write for Progress<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    Progress(stage).write_all(bytes)
 }
 
 pub(crate) struct DisplayRecords {
@@ -375,6 +412,7 @@ pub(crate) struct DisplayRecords {
     prefix_witness: Option<PrefixWitness>,
     tool_result_witnesses: Vec<ToolResultWitness>,
     compact_text_bytes: usize,
+    compact_text_records: u64,
 }
 
 // Private to this staged file, and consumed by its next prefix scan.
@@ -402,6 +440,10 @@ impl DisplayRecords {
         let mut staged = stage.finish().unwrap();
         let roots = staged.take_causal_roots();
         (staged, roots)
+    }
+
+    pub(super) fn text_append_counts(&self) -> Option<(usize, usize)> {
+        Some((self.text_append_rows?, self.count))
     }
 
     pub(super) fn is_single_record(&self) -> bool {
@@ -483,26 +525,48 @@ impl DisplayRecords {
 
     pub(super) fn scan_capturing_prefix(
         &mut self,
+        text_appends: bool,
         mut consume: impl FnMut(StagedRenderRecord) -> Result<()>,
     ) -> Result<()> {
         self.prefix_witness = None;
+        let compact = if text_appends && self.text_append_rows.is_some() {
+            self.compact_text_records
+        } else {
+            0
+        };
         if self.multi_prefix_bytes != 0 {
             let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
             let mut prefix = PrefixIdentities::default();
-            self.scan_lines(|line, release, _| {
-                let record = serde_json::from_slice(line)?;
+            self.scan_lines(|line, release, index| {
+                let decoded = decode_staged_render_record(line, compact, index)?;
                 digest.update(line);
                 release_scan_line(line, release);
                 // Capture the typed identities before the renderer moves or
                 // filters payloads. Presentation is not an identity index.
-                prefix.visit(&record, false);
-                consume(StagedRenderRecord::Journal(record))
+                match &decoded {
+                    StagedRenderRecord::Journal(record) => {
+                        prefix.visit(record, false);
+                    }
+                    StagedRenderRecord::Text(append) => {
+                        prefix.visit_staged_text(append.turn_id, append.identities());
+                    }
+                }
+                consume(decoded)
             })?;
             self.prefix_witness = Some(PrefixWitness {
                 sha256: digest.finish(),
                 prefix,
             });
             return Ok(());
+        }
+        if compact != 0 {
+            // Smaller frames don't publish a prefix witness. Only change
+            // rendering, leaving the independent prefix reread intact.
+            return self.scan_lines(|line, release, index| {
+                let decoded = decode_staged_render_record(line, compact, index)?;
+                release_scan_line(line, release);
+                consume(decoded)
+            });
         }
         let expected_bytes = self.single_record_reserve;
         let compact_text_bytes = self.compact_text_bytes;
@@ -650,6 +714,21 @@ impl DisplayRecords {
         );
         Ok(())
     }
+}
+
+fn decode_staged_render_record(
+    line: &[u8],
+    compact: u64,
+    index: usize,
+) -> Result<StagedRenderRecord> {
+    if index < u64::BITS as usize
+        && (compact >> index) & 1 != 0
+        && let Some(append) = StagedTextAppend::decode(line)
+    {
+        return Ok(StagedRenderRecord::Text(append));
+    }
+    // The complete original line is still available on a miss.
+    Ok(StagedRenderRecord::Journal(serde_json::from_slice(line)?))
 }
 
 fn matches_prefix_bytes(
@@ -893,7 +972,7 @@ mod tests {
             assert!(roots.is_some());
             assert_eq!(staged.single_record_reserve, 0);
             staged
-                .scan_capturing_prefix(|projected| {
+                .scan_capturing_prefix(false, |projected| {
                     match projected {
                         StagedRenderRecord::Text(append) => {
                             assert!(!rich);
@@ -939,6 +1018,113 @@ mod tests {
                 tool_results: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn batch_decoder_is_opt_in_and_keeps_all_mixed_prefix_identities() {
+        use crate::{domain::new_turn_id, model_standard::PartScope};
+        let mut first = large_text_append();
+        first.turn_id = Some(new_turn_id());
+        let JournalEntry::HistoryMutated(plain) = &mut first.entry else {
+            unreachable!()
+        };
+        let hidden = &mut plain.messages[0].parts[0];
+        hidden.scope = PartScope::Trace;
+        let hidden_id = hidden.part_id;
+
+        let mut rich = large_text_append();
+        rich.session_seq = 2;
+        rich.timestamp_ms = -100;
+        rich.turn_id = Some(new_turn_id());
+        let JournalEntry::HistoryMutated(m) = &mut rich.entry else {
+            unreachable!()
+        };
+        m.messages.last_mut().unwrap().name = Some("named".into());
+        let last_part = m.messages.last().unwrap().parts[0].part_id;
+
+        let (mut staged, roots) = DisplayRecords::stage_for_test(&[first, rich]);
+        assert!(roots.is_some());
+        assert_eq!(staged.text_append_rows, Some(2 * MIN_ROWS));
+        assert_ne!(staged.multi_prefix_bytes, 0);
+        for allow in [false, true] {
+            let mut narrowed = 0;
+            staged
+                .scan_capturing_prefix(allow, |row| {
+                    if let StagedRenderRecord::Text(append) = row {
+                        narrowed += 1;
+                        assert_eq!(append.session_seq.get(), 1);
+                        assert_eq!(append.timestamp_ms, 42);
+                        assert_eq!(append.into_rows().len(), MIN_ROWS);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(narrowed, usize::from(allow));
+            let witnessed = staged.scan_prefix().unwrap();
+            assert!(witnessed.has_explicit_part(&hidden_id));
+            assert!(witnessed.has_explicit_part(&last_part));
+        }
+    }
+
+    #[test]
+    fn medium_batches_narrow_display_without_publishing_a_prefix_witness() {
+        let mut first = large_text_append();
+        let JournalEntry::HistoryMutated(first_rows) = &mut first.entry else {
+            unreachable!()
+        };
+        for row in &mut first_rows.messages {
+            let ContentPart::Text { text } = &mut row.parts[0].payload else {
+                unreachable!()
+            };
+            *text = "short 🦀 line".into();
+        }
+        let first_id = first_rows.messages[0].parts[0].part_id;
+        let mut next = first.clone();
+        next.session_seq = 2;
+        next.record_id = new_record_id();
+        let (mut staged, roots) = DisplayRecords::stage_for_test(&[first, next]);
+        assert!(roots.is_some());
+        assert_eq!(staged.multi_prefix_bytes, 0);
+        let mut seen = 0;
+        staged
+            .scan_capturing_prefix(true, |record| {
+                let StagedRenderRecord::Text(append) = record else {
+                    panic!("medium fallback")
+                };
+                seen += 1;
+                assert_eq!(append.session_seq.get(), seen);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, 2);
+        assert!(staged.prefix_witness.is_none());
+        assert!(staged.scan_prefix().unwrap().has_explicit_part(&first_id));
+    }
+
+    #[test]
+    fn invalid_batch_has_the_same_error_and_no_committed_prefix_witness() {
+        let first = large_text_append();
+        let mut next = first.clone();
+        next.session_seq = 2;
+        next.record_id = new_record_id();
+
+        let (mut staged, _) = DisplayRecords::stage_for_test(&[first, next]);
+        staged.file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        staged.file.read_to_end(&mut bytes).unwrap();
+        let last = bytes.iter().position(|x| *x == b'\n').unwrap() + 1;
+        let key = b"\"history_mutated\"";
+        let index = bytes[last..]
+            .windows(key.len())
+            .position(|window| window == key)
+            .unwrap();
+        bytes[last + index + 1] = b'X';
+        staged.file.rewind().unwrap();
+        staged.file.write_all(&bytes).unwrap();
+        let canonical = staged.scan_capturing_prefix(false, |_| Ok(())).unwrap_err();
+        let mixed = staged.scan_capturing_prefix(true, |_| Ok(())).unwrap_err();
+        assert_eq!(canonical.to_string(), mixed.to_string());
+        assert!(staged.prefix_witness.is_none());
     }
 
     #[test]
@@ -1007,10 +1193,10 @@ mod tests {
         let mut staged = writer.finish().unwrap();
         assert_eq!(staged.text_append_rows, Some(MIN_ROWS));
         assert_eq!(staged.multi_prefix_bytes, 0);
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         assert!(staged.prefix_witness.is_none());
         assert!(staged.scan_prefix().unwrap().has_explicit_part(&last));
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         staged
             .file
             .set_len(staged.file.metadata().unwrap().len() - 1)
@@ -1046,13 +1232,13 @@ mod tests {
         let mut exact = vec![0; size];
         staged.file.rewind().unwrap();
         staged.file.read_exact(&mut exact).unwrap();
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         assert!(staged.prefix_witness.is_some());
         assert!(staged.scan_prefix().unwrap().has_explicit_part(&first));
         assert!(staged.prefix_witness.is_none());
 
         // Rearm from the original complete stage before doing any test writes.
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
             unreachable!();
         };
@@ -1095,7 +1281,7 @@ mod tests {
             staged.file.set_len(size as u64).unwrap();
             staged.file.rewind().unwrap();
             staged.file.write_all(&exact).unwrap();
-            staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+            staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
             assert!(staged.prefix_witness.is_some());
             if truncated {
                 staged.file.set_len(size as u64 - 1).unwrap();
@@ -1159,7 +1345,7 @@ mod tests {
 
         let mut seqs = Vec::new();
         staged
-            .scan_capturing_prefix(|input| {
+            .scan_capturing_prefix(false, |input| {
                 let StagedRenderRecord::Journal(record) = input else {
                     unreachable!("multi-record stages must use the typed renderer");
                 };
@@ -1177,7 +1363,7 @@ mod tests {
         assert!(verified.has_explicit_part(&second));
         assert!(verified.has_explicit_part(&tail));
 
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         let JournalEntry::HistoryMutated(mutation) = &mut record.entry else {
             unreachable!();
         };
@@ -1196,7 +1382,7 @@ mod tests {
         assert!(!prefix.has_explicit_part(&tail));
         assert!(prefix.has_explicit_part(&changed));
 
-        staged.scan_capturing_prefix(|_| Ok(())).unwrap();
+        staged.scan_capturing_prefix(false, |_| Ok(())).unwrap();
         staged.file.seek(io::SeekFrom::End(0)).unwrap();
         let bad = b"{not json}\n";
         staged.file.write_all(bad).unwrap();
@@ -1204,5 +1390,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(staged.scan_prefix().unwrap_err().to_string(), expected);
+    }
+}
+
+#[cfg(test)]
+mod buffered_fragment_tests {
+    use super::*;
+
+    #[test]
+    fn buffered_fragments_keep_the_exact_budget_and_inert_empty_writes() {
+        let mut stage = DisplayRecordWriter::new().unwrap();
+        stage.remaining = 5;
+        stage.write_all(b"abc").unwrap();
+        assert_eq!(stage.remaining, 2);
+        assert_eq!(stage.writer.as_ref().unwrap().buffer(), b"abc");
+        assert_eq!(
+            stage.write_all(b"def").unwrap_err().to_string(),
+            "transcript staging exceeds byte budget",
+        );
+        assert_eq!(stage.remaining, 2);
+        assert_eq!(stage.writer.as_ref().unwrap().buffer(), b"abc");
+        stage.write_all(b"de").unwrap();
+        assert_eq!(stage.remaining, 0);
+        let mut file = stage.writer.take().unwrap().into_inner().unwrap();
+        file.rewind().unwrap();
+        let mut received = Vec::new();
+        file.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"abcde");
+        assert!(stage.write_all(b"").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_boundary_flush_preserves_the_original_byte_progress() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut stage = DisplayRecordWriter::new().unwrap();
+        stage.writer = Some(BufWriter::with_capacity(
+            4,
+            File::open(file.path()).unwrap(),
+        ));
+        stage.remaining = 12;
+        stage.write_all(b"abc").unwrap();
+        assert_eq!(stage.remaining, 9);
+        assert!(stage.write_all(b"de").is_err());
+        assert_eq!(stage.remaining, 9);
+        assert_eq!(stage.writer.as_ref().unwrap().buffer(), b"abc");
+        stage.discard();
     }
 }

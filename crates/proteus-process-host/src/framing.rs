@@ -25,17 +25,34 @@ pub trait Framing: Clone + Send + 'static {
     }
 }
 
-fn compact_text_with_capacity(message: &Value, bytes: usize) -> String {
-    use std::fmt::Write as _;
-
-    let mut text = String::with_capacity(bytes);
-    write!(&mut text, "{message}").expect("write JSON to String");
-    text
+fn compact_body_with_capacity(message: &Value, bytes: usize) -> Vec<u8> {
+    // Non-alternate Value Display uses the same compact serializer.
+    // Keep its formatting-error mapping without routing bytes through fmt.
+    let mut body = Vec::with_capacity(bytes);
+    serde_json::to_writer(&mut body, message)
+        .map_err(|_| std::fmt::Error)
+        .expect("write JSON to String");
+    body
 }
 
 #[cfg(test)]
 mod write_capacity_tests {
     use super::*;
+
+    #[test]
+    fn hinted_compact_buffer_matches_display_for_nested_values() {
+        let value = serde_json::json!({
+            "z": [false, null, -0.0, 1.25, u64::MAX],
+            "a": {"escaped\nkey": "🦀\t\\\0\r\""}
+        });
+        let expected = value.to_string();
+        for bytes in [0, 1, expected.len(), expected.len() + 8] {
+            assert_eq!(
+                compact_body_with_capacity(&value, bytes),
+                expected.as_bytes()
+            );
+        }
+    }
 
     #[test]
     fn capacity_hint_never_defines_framed_bytes_or_content_length() {
@@ -102,8 +119,8 @@ impl Framing for NewlineJsonFraming {
             let _ = buffered.into_parts();
             return result;
         }
-        let body = compact_text_with_capacity(message, bytes.min(self.max_frame_bytes));
-        writer.write_all(body.as_bytes())?;
+        let body = compact_body_with_capacity(message, bytes.min(self.max_frame_bytes));
+        writer.write_all(&body)?;
         writer.write_all(b"\n")?;
         writer.flush()?;
         Ok(())
@@ -134,10 +151,7 @@ impl Framing for NewlineJsonFraming {
                 if !line.is_empty() && buffer.len() >= 1024 && !buffer.contains(&b'\n') {
                     buffer.len()
                 } else {
-                    buffer
-                        .iter()
-                        .position(|byte| *byte == b'\n')
-                        .map_or(buffer.len(), |position| position + 1)
+                    newline_position(buffer).map_or(buffer.len(), |position| position + 1)
                 };
             if line.len().saturating_add(bytes_to_take) > self.max_frame_bytes {
                 bail!(
@@ -167,6 +181,56 @@ impl Framing for NewlineJsonFraming {
         }
 
         parse_newline_json(&line)
+    }
+}
+
+fn newline_position(buffer: &[u8]) -> Option<usize> {
+    // A small complete frame may be followed by other frames in the same
+    // reader buffer. Keep its first few bytes on the original short scan.
+    if buffer.len() < 256 {
+        return buffer.iter().position(|&byte| byte == b'\n');
+    }
+    let (prefix, rest) = buffer.split_at(32);
+    if let Some(pos) = prefix.iter().position(|&byte| byte == b'\n') {
+        return Some(pos);
+    }
+
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const NEWLINE: u64 = u64::from_le_bytes([b'\n'; 8]);
+    let (words, tail) = rest.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let delta = u64::from_le_bytes(*word) ^ NEWLINE;
+        // No lane can carry into the next: the largest sum is 0xfe.
+        // The high bit of a lane is set precisely when that byte is '\n'.
+        let hits = !(((delta & LOW) + LOW) | delta) & !LOW;
+        if hits != 0 {
+            return Some(32 + i * 8 + hits.trailing_zeros() as usize / 8);
+        }
+    }
+    tail.iter()
+        .position(|&byte| byte == b'\n')
+        .map(|i| 32 + words.len() * 8 + i)
+}
+
+#[cfg(test)]
+#[test]
+fn newline_position_keeps_the_earliest_byte_in_every_group() {
+    for len in [0, 1, 31, 32, 33, 127, 255, 256, 257, 265, 1024, 8192] {
+        let mut bytes = vec![0u8; len];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = [0, b'\t', b'\r', 0x8a, 0xff, b'a'][index % 6];
+        }
+        assert_eq!(newline_position(&bytes), None);
+        for i in 0..len {
+            let replaced = std::mem::replace(&mut bytes[i], b'\n');
+            if i + 1 < len {
+                let after = std::mem::replace(&mut bytes[i + 1], b'\n');
+                assert_eq!(newline_position(&bytes), Some(i));
+                bytes[i + 1] = after;
+            }
+            assert_eq!(newline_position(&bytes), Some(i));
+            bytes[i] = replaced;
+        }
     }
 }
 
@@ -210,9 +274,9 @@ impl Framing for ContentLengthFraming {
         message: &Value,
         bytes: usize,
     ) -> Result<()> {
-        let body = compact_text_with_capacity(message, bytes.min(self.max_frame_bytes));
+        let body = compact_body_with_capacity(message, bytes.min(self.max_frame_bytes));
         write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
-        writer.write_all(body.as_bytes())?;
+        writer.write_all(&body)?;
         writer.flush()?;
         Ok(())
     }

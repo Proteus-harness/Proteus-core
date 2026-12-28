@@ -287,9 +287,14 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
         // remainder need not be ASCII to end the preview here.
         text.len().min(LIMIT)
     } else {
-        text.char_indices()
-            .nth(LIMIT)
-            .map_or(text.len(), |(end, _)| end)
+        // Each scalar occupies at least one byte. Count the first valid
+        // byte prefix in bulk and decode only the remaining scalars.
+        let prefix = text.floor_char_boundary(LIMIT);
+        let remaining = LIMIT - text[..prefix].chars().count();
+        text[prefix..]
+            .char_indices()
+            .nth(remaining)
+            .map_or(text.len(), |(end, _)| prefix + end)
     };
     // Other turns lose their records below. Reuse a complete preview without
     // retaining spare capacity or taking text needed by the selected detail.
@@ -297,6 +302,39 @@ fn prompt_preview(text: &mut String, selected: bool) -> String {
         std::mem::take(text)
     } else {
         text[..end].to_owned()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prompt_limit_matches_scalar_clipping_and_keeps_ownership() {
+    for atom in [
+        "🇺🇿🦀",
+        "Разбор истории",
+        "abc",
+        "e\u{301}🧪",
+        "界",
+        "\0\r\n",
+    ] {
+        for offset in [0, 1, 175, 176, 177, 178, 179, 180, 181] {
+            for count in [0, 1, 2, 8, 45, 179, 180, 181] {
+                let original = "x".repeat(offset) + &atom.repeat(count);
+                let expected: String = original.chars().take(180).collect();
+                for selected in [false, true] {
+                    let mut owned = original.clone().into_boxed_str().into_string();
+                    let expected_move = !selected && expected.len() == original.len();
+                    let pointer = owned.as_ptr();
+                    let shown = prompt_preview(&mut owned, selected);
+                    assert_eq!(shown, expected);
+                    if expected_move {
+                        assert!(owned.is_empty());
+                        assert_eq!(shown.as_ptr(), pointer);
+                    } else {
+                        assert_eq!(owned, original);
+                    }
+                }
+            }
+        }
     }
 }
 

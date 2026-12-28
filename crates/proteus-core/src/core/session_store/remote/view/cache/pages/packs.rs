@@ -1,7 +1,9 @@
 //! Several sealed logical leaves can share one content-addressed storage value.
 //! Singletons retain their original logical key. A large leaf can independently
 //! compress its payload without changing the manifest or requiring a second copy.
-use super::super::{hash, read_content_value, read_value, write_content_value, write_value};
+use super::super::{
+    hash, read_content_value_with_hint, read_value, write_content_value, write_value,
+};
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use miniz_oxide::{
@@ -27,7 +29,10 @@ const MAX_BYTES: usize = 256 * 1024;
 
 /// A compressed singleton is addressed by the digest of the *decoded* array.
 /// Never decompress a user-defined object that happens to have a similar key.
-pub(in super::super) fn decode_singleton(value: Value) -> Option<Value> {
+pub(in super::super) fn decode_singleton(
+    value: Value,
+    raw_len_hint: Option<usize>,
+) -> Option<Value> {
     let Some(frame) = value.get("display_leaf_deflate_v1") else {
         return Some(value);
     };
@@ -36,9 +41,36 @@ pub(in super::super) fn decode_singleton(value: Value) -> Option<Value> {
     }
     let compressed = STANDARD.decode(frame.as_str()?).ok()?;
     drop(value);
-    let raw = decompress_to_vec_with_limit(&compressed, NORMAL_PAGE_BYTES).ok()?;
+    let raw = inflate_singleton(&compressed, raw_len_hint)?;
+    // Parsing the expanded JSON no longer needs the deflate input.
+    drop(compressed);
     let decoded: Value = serde_json::from_slice(&raw).ok()?;
     decoded.is_array().then_some(decoded)
+}
+
+fn inflate_singleton(compressed: &[u8], raw_len_hint: Option<usize>) -> Option<Vec<u8>> {
+    // A cache leaf published with this length uses the same exact compact
+    // encoding. Treat the manifest length only as a capacity hint: a stale
+    // or different length must use the original bounded inflater.
+    if let Some(len) = raw_len_hint.filter(|&len| {
+        (MAX_BYTES..=NORMAL_PAGE_BYTES).contains(&len)
+            && !compressed.is_empty()
+            && compressed.len() <= len / 4
+    }) {
+        let mut raw = vec![0; len];
+        let mut inflater = Box::<DecompressorOxide>::default();
+        let (status, _, written) = decompress(
+            &mut inflater,
+            compressed,
+            &mut raw,
+            0,
+            TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        if status == TINFLStatus::Done && written == len {
+            return Some(raw);
+        }
+    }
+    decompress_to_vec_with_limit(compressed, NORMAL_PAGE_BYTES).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,7 +183,11 @@ pub(super) struct LeafScratch {
 }
 
 impl LeafScratch {
-    fn encode(&mut self, value: &Value, bytes: usize) -> serde_json::Result<Option<String>> {
+    fn encode<const SINGLETON: bool>(
+        &mut self,
+        value: &Value,
+        bytes: usize,
+    ) -> serde_json::Result<Option<String>> {
         if bytes <= MAX_BYTES - 2 && self.raw.capacity() > MAX_BYTES {
             // Back in historical packs after a large singleton: its raw
             // and deflate allocations need not live until the hot tail.
@@ -167,11 +203,11 @@ impl LeafScratch {
             self.raw = Vec::new();
             return Ok(None);
         }
-        self.compress();
-        Ok(Some(STANDARD.encode(&self.compressed)))
+        let compressed = self.compress();
+        Ok(encode_frame::<SINGLETON>(compressed, bytes))
     }
 
-    fn compress(&mut self) {
+    fn compress(&mut self) -> &[u8] {
         // Match deflate_v1's raw level-1 encoding, with an empty dictionary for each leaf.
         let compressor = match &mut self.compressor {
             Some(compressor) => {
@@ -186,26 +222,27 @@ impl LeafScratch {
         // (or a different buffer length) can change the resulting deflate bytes;
         // those bytes are part of the content-addressed cache format.
         let mut input = self.raw.as_slice();
-        self.compressed.clear();
-        self.compressed.resize((input.len() / 2).max(2), 0);
+        let mut out_len = (input.len() / 2).max(2);
         let mut out_pos = 0;
         loop {
+            // Only newly needed space must be initialized. Expose precisely
+            // the previous destination schedule, and return only bytes written.
+            if self.compressed.len() < out_len {
+                self.compressed.resize(out_len, 0);
+            }
             let (status, bytes_in, bytes_out) = compress(
                 compressor,
                 input,
-                &mut self.compressed[out_pos..],
+                &mut self.compressed[out_pos..out_len],
                 TDEFLFlush::Finish,
             );
             out_pos += bytes_out;
             match status {
-                TDEFLStatus::Done => {
-                    self.compressed.truncate(out_pos);
-                    break;
-                }
+                TDEFLStatus::Done => return &self.compressed[..out_pos],
                 TDEFLStatus::Okay if bytes_in <= input.len() => {
                     input = &input[bytes_in..];
-                    if self.compressed.len().saturating_sub(out_pos) < 30 {
-                        self.compressed.resize(self.compressed.len() * 2, 0);
+                    if out_len.saturating_sub(out_pos) < 30 {
+                        out_len *= 2;
                     }
                 }
                 _ => panic!("Bug! Unexpectedly failed to compress!"),
@@ -223,6 +260,17 @@ pub(super) struct PendingPack {
     logical_bytes: usize,
     wire_bytes: usize,
     smallest: usize,
+}
+
+fn encode_frame<const SINGLETON: bool>(compressed: &[u8], raw_bytes: usize) -> Option<String> {
+    // The singleton otherwise discards a frame above half its raw size.
+    // STANDARD emits padded Base64, so this length is exact without encoding.
+    if SINGLETON
+        && base64::encoded_len(compressed.len(), true).is_some_and(|len| len > raw_bytes / 2)
+    {
+        return None;
+    }
+    Some(STANDARD.encode(compressed))
 }
 
 fn singleton_body(value: Value, bytes: usize, frame: Option<String>) -> Value {
@@ -265,14 +313,19 @@ impl PendingPack {
             }
             // A hit verifies the existing decoded content; computing a new
             // frame first would serialize and deflate a leaf we won't write.
-            if read_content_value(store, digest).is_some() {
+            if read_content_value_with_hint(store, digest, Some(bytes)).is_some() {
                 return Some(());
             }
-            let frame = scratch.encode(&value, bytes).ok()?;
+            let frame = scratch.encode::<true>(&value, bytes).ok()?;
+            if !historical {
+                // Every later hot leaf starts with empty compression scratch.
+                // Do not pin this one's raw buffer and dictionary across storage I/O.
+                *scratch = LeafScratch::default();
+            }
             let value = singleton_body(value, bytes, frame);
             return write_value(store, source, &format!("display-data-{digest}"), value);
         }
-        let Some(frame) = scratch.encode(&value, bytes).ok()? else {
+        let Some(frame) = scratch.encode::<false>(&value, bytes).ok()? else {
             self.flush(store, source, section)?;
             return write_content_value(store, source, &section.pages[index].hash, value);
         };
@@ -350,11 +403,74 @@ mod tests {
     use miniz_oxide::deflate::compress_to_vec;
 
     #[test]
+    fn singleton_length_is_only_a_hint_and_never_changes_decoded_content() {
+        let frame = |raw: &[u8]| {
+            serde_json::json!({
+                "display_leaf_deflate_v1": STANDARD.encode(compress_to_vec(raw, 1))
+            })
+        };
+        let leaf = serde_json::json!([{"text": "ordinary prose ".repeat(MAX_BYTES / 8)}]);
+        let raw = serde_json::to_vec(&leaf).unwrap();
+        let packed = frame(&raw);
+        for hint in [
+            None,
+            Some(raw.len()),
+            Some(raw.len() - 1),
+            Some(raw.len() + 1),
+            Some(NORMAL_PAGE_BYTES + 1),
+        ] {
+            assert_eq!(decode_singleton(packed.clone(), hint), Some(leaf.clone()));
+            assert_eq!(decode_singleton(leaf.clone(), hint), Some(leaf.clone()));
+        }
+
+        let mut short = compress_to_vec(&raw, 1);
+        short.truncate(short.len() / 2);
+        let truncated = serde_json::json!({"display_leaf_deflate_v1": STANDARD.encode(short)});
+        assert_eq!(decode_singleton(truncated.clone(), None), None);
+        assert_eq!(decode_singleton(truncated, Some(raw.len())), None);
+        let other_shape = frame(br#"{"not":"a leaf array"}"#);
+        assert_eq!(decode_singleton(other_shape.clone(), None), None);
+        assert_eq!(decode_singleton(other_shape, Some(raw.len())), None);
+
+        let oversized =
+            serde_json::to_vec(&serde_json::json!(["x".repeat(NORMAL_PAGE_BYTES)])).unwrap();
+        let invalid = frame(&oversized);
+        assert_eq!(decode_singleton(invalid.clone(), None), None);
+        assert_eq!(decode_singleton(invalid, Some(NORMAL_PAGE_BYTES)), None);
+    }
+
+    #[test]
+    fn singleton_frame_rejection_matches_the_padded_wire_cutoff() {
+        for compressed in [b"".as_slice(), b"a", b"ab", b"abc", b"abcd", b"abcde"] {
+            let frame = STANDARD.encode(compressed);
+            let boundary = 2 * frame.len();
+            for raw_bytes in [boundary.saturating_sub(1), boundary, boundary + 1] {
+                let raw = Value::Array(vec![Value::Null]);
+                assert_eq!(
+                    singleton_body(
+                        raw.clone(),
+                        raw_bytes,
+                        encode_frame::<true>(compressed, raw_bytes),
+                    ),
+                    singleton_body(raw, raw_bytes, Some(frame.clone()))
+                );
+                assert_eq!(
+                    encode_frame::<false>(compressed, raw_bytes),
+                    Some(frame.clone())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn small_archive_pack_releases_large_singleton_scratch() {
         let mut scratch = LeafScratch::default();
         let large = serde_json::json!(["x".repeat(3 * 1024 * 1024)]);
         let bytes = serde_json::to_vec(&large).unwrap();
-        let compressed = scratch.encode(&large, bytes.len()).unwrap().unwrap();
+        let compressed = scratch
+            .encode::<false>(&large, bytes.len())
+            .unwrap()
+            .unwrap();
         assert_eq!(compressed, STANDARD.encode(compress_to_vec(&bytes, 1)));
         let large_capacity = scratch.raw.capacity() + scratch.compressed.capacity();
         assert!(large_capacity > 3 * 1024 * 1024);
@@ -362,7 +478,10 @@ mod tests {
 
         let small = serde_json::json!(["старый ответ 🦀".repeat(128)]);
         let bytes = serde_json::to_vec(&small).unwrap();
-        let compressed = scratch.encode(&small, bytes.len()).unwrap().unwrap();
+        let compressed = scratch
+            .encode::<false>(&small, bytes.len())
+            .unwrap()
+            .unwrap();
         assert_eq!(compressed, STANDARD.encode(compress_to_vec(&bytes, 1)));
         assert!(scratch.raw.capacity() + scratch.compressed.capacity() <= MAX_BYTES);
         assert_eq!(
@@ -435,8 +554,8 @@ mod tests {
                         }
                     })
                     .collect();
-                scratch.compress();
-                assert_eq!(scratch.compressed, compress_to_vec(&scratch.raw, 1));
+                let want = compress_to_vec(&scratch.raw, 1);
+                assert_eq!(scratch.compress(), want.as_slice());
             }
         }
     }
@@ -448,12 +567,15 @@ mod tests {
         let raw = serde_json::to_vec(&value).unwrap();
         let frame = STANDARD.encode(compress_to_vec(&raw, 1));
         assert_eq!(
-            scratch.encode(&value, raw.len()).unwrap(),
+            scratch.encode::<false>(&value, raw.len()).unwrap(),
             Some(frame.clone())
         );
         let actual = serde_json::json!(["x".repeat(MAX_BYTES)]);
-        assert_eq!(scratch.encode(&actual, raw.len()).unwrap(), None);
+        assert_eq!(scratch.encode::<false>(&actual, raw.len()).unwrap(), None);
         assert_eq!(scratch.raw.capacity(), 0);
-        assert_eq!(scratch.encode(&value, raw.len()).unwrap(), Some(frame));
+        assert_eq!(
+            scratch.encode::<false>(&value, raw.len()).unwrap(),
+            Some(frame)
+        );
     }
 }

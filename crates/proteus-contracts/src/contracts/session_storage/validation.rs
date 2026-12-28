@@ -160,7 +160,16 @@ impl SessionStorageRequest {
                     );
                     sequence = record.session_seq;
                 }
-                serde_json::to_writer(ByteCounter::new(SESSION_STORAGE_PAGE_BYTE_BUDGET), records)?;
+                if let Some(counted) =
+                    count_dense_append(records, SESSION_STORAGE_PAGE_BYTE_BUDGET, true)
+                {
+                    counted?;
+                } else {
+                    serde_json::to_writer(
+                        ByteCounter::new(SESSION_STORAGE_PAGE_BYTE_BUDGET),
+                        records,
+                    )?;
+                }
             }
             (
                 Self::Create {
@@ -293,9 +302,13 @@ impl SessionStorageRequest {
                 } else {
                     SESSION_STORAGE_PAGE_BYTE_BUDGET
                 };
-                let mut counter = ByteCounter::new(byte_budget);
-                for record in &page.records {
-                    serde_json::to_writer(&mut counter, record)?;
+                if let Some(counted) = count_dense_append(&page.records, byte_budget, false) {
+                    counted?;
+                } else {
+                    let mut counter = ByteCounter::new(byte_budget);
+                    for record in &page.records {
+                        serde_json::to_writer(&mut counter, record)?;
+                    }
                 }
                 let display_only = matches!(self, Self::ReadDisplayRecords { .. });
                 let mut sequence = *after_seq;
@@ -589,6 +602,201 @@ pub(super) fn metadata_value_fits(value: &serde_json::Value) -> serde_json::Resu
     Ok(budget.0.is_some())
 }
 
+// Count one dense Append in the original wire order. The normal serializer
+// still handles every non-text row, including its failures. An unavailable
+// envelope proof leaves the entire response on the original path.
+fn count_dense_append(
+    records: &[JournalRecord],
+    limit: usize,
+    array: bool,
+) -> Option<serde_json::Result<()>> {
+    use crate::storage::journal::{HistoryMutated, HistoryMutationKind};
+    let [
+        JournalRecord {
+            schema_version,
+            record_id,
+            session_seq,
+            timestamp_ms,
+            session_id,
+            execution_id,
+            thread_id,
+            turn_id,
+            entry:
+                JournalEntry::HistoryMutated(HistoryMutated {
+                    previous_revision,
+                    new_revision,
+                    mutation: HistoryMutationKind::Append,
+                    messages,
+                    compaction: None,
+                    tool_results,
+                }),
+        },
+    ] = records
+    else {
+        return None;
+    };
+    if messages.len() < 256 || !tool_results.is_empty() {
+        return None;
+    }
+
+    // Obtain the fixed envelope from the real serializer. No body is cloned
+    // and its values (IDs, numbers, and enum tags) cannot contain this marker.
+    let header = JournalRecord {
+        schema_version: *schema_version,
+        record_id: *record_id,
+        session_seq: *session_seq,
+        timestamp_ms: *timestamp_ms,
+        session_id: *session_id,
+        execution_id: *execution_id,
+        thread_id: *thread_id,
+        turn_id: *turn_id,
+        entry: JournalEntry::HistoryMutated(HistoryMutated {
+            previous_revision: *previous_revision,
+            new_revision: *new_revision,
+            mutation: HistoryMutationKind::Append,
+            messages: Vec::new(),
+            compaction: None,
+            tool_results: Vec::new(),
+        }),
+    };
+    const EMPTY_MESSAGES: &[u8] = b"\"messages\":[]";
+    let mut header_bytes = [0u8; 768];
+    let mut output = std::io::Cursor::new(&mut header_bytes[..]);
+    serde_json::to_writer(&mut output, &header).ok()?;
+    let len = output.position() as usize;
+    let split = header_bytes[..len]
+        .windows(EMPTY_MESSAGES.len())
+        .position(|w| w == EMPTY_MESSAGES)?
+        + EMPTY_MESSAGES.len()
+        - 1;
+
+    fn spend(counter: &mut ByteCounter, bytes: usize) -> serde_json::Result<()> {
+        let Some(left) = counter.remaining.checked_sub(bytes) else {
+            // Preserve the original Serde I/O error without depending on its
+            // hidden constructor or an alternative error classification.
+            return serde_json::to_writer(ByteCounter::new(0), &());
+        };
+        counter.remaining = left;
+        Ok(())
+    }
+
+    fn count(
+        messages: &[CanonicalMessage],
+        limit: usize,
+        before: usize,
+        after: usize,
+    ) -> serde_json::Result<()> {
+        let mut counter = ByteCounter::new(limit);
+        spend(&mut counter, before)?;
+        for (i, row) in messages.iter().enumerate() {
+            spend(&mut counter, usize::from(i != 0))?;
+            if let Some((shell, body)) = plain_text_shell(row) {
+                spend(&mut counter, shell)?;
+                spend(&mut counter, body.len())?;
+                for chunk in body.as_bytes().chunks(4_096) {
+                    spend(&mut counter, compact_escape_extra(chunk))?;
+                }
+            } else {
+                serde_json::to_writer(&mut counter, row)?;
+            }
+        }
+        spend(&mut counter, after)
+    }
+
+    Some(count(
+        messages,
+        limit,
+        split + usize::from(array),
+        len - split + usize::from(array),
+    ))
+}
+
+// This adds only compact JSON escaping (quotation marks are in the shell).
+// At most five extra bytes per input byte, and callers pass at most 4096.
+fn compact_escape_extra(chunk: &[u8]) -> usize {
+    fn has_zero_byte(word: u64) -> bool {
+        word.wrapping_sub(u64::from_ne_bytes([1; 8])) & !word & u64::from_ne_bytes([0x80; 8]) != 0
+    }
+    let (words, _) = chunk.as_chunks::<8>();
+    let plain = words
+        .iter()
+        .position(|word| {
+            // For a boolean test, inter-byte borrow cannot hide a zero byte
+            // or make an all-nonzero word match.
+            let word = u64::from_ne_bytes(*word);
+            has_zero_byte(word & u64::from_ne_bytes([0xe0; 8]))
+                || has_zero_byte(word ^ u64::from_ne_bytes([b'"'; 8]))
+                || has_zero_byte(word ^ u64::from_ne_bytes([b'\\'; 8]))
+        })
+        .unwrap_or(words.len())
+        * 8;
+    usize::from(
+        chunk[plain..]
+            .iter()
+            .map(|&byte| {
+                let short_control = matches!(byte, 8..=10 | 12..=13);
+                let short = short_control || matches!(byte, b'"' | b'\\');
+                u16::from(short) + 5 * u16::from(byte < b' ' && !short_control)
+            })
+            .sum::<u16>(),
+    )
+}
+
+fn plain_text_shell(row: &CanonicalMessage) -> Option<(usize, &str)> {
+    use crate::model_standard::{
+        CanonicalPart, ContentPart, MessagePhase, MessageRole, PartProvenance, PartScope,
+    };
+    let CanonicalMessage {
+        id: _,
+        role,
+        phase,
+        parts,
+        name: None,
+        tool_call_id: None,
+        metadata,
+    } = row
+    else {
+        return None;
+    };
+    if !metadata.is_null() || parts.is_cold() {
+        return None;
+    }
+    let [
+        CanonicalPart {
+            part_id: _,
+            provenance,
+            scope: PartScope::Conversation,
+            payload: ContentPart::Text { text },
+        },
+    ] = &parts[..]
+    else {
+        return None;
+    };
+    // Compact empty Text with fixed-width UUIDs, longest permitted role,
+    // phase and provenance, including all field names and delimiters.
+    const SHELL: usize = concat!(
+        r#"{"id":"00000000-0000-0000-0000-000000000000","role":"Assistant","phase":"final_answer","#,
+        r#""parts":[{"part_id":"00000000-0000-0000-0000-000000000000","provenance":"model","#,
+        r#""scope":"conversation","payload":{"Text":{"text":""}}}],"name":null,"tool_call_id":null,"metadata":null}"#,
+    ).len();
+    let role_delta = match role {
+        MessageRole::Assistant => 0,
+        MessageRole::User => 5,
+        _ => return None,
+    };
+    let phase_delta = match phase {
+        Some(MessagePhase::FinalAnswer) => 0,
+        Some(MessagePhase::Commentary) => 2,
+        None => 10,
+    };
+    let provenance_delta = match provenance {
+        PartProvenance::Model => 0,
+        PartProvenance::User => 1,
+        _ => return None,
+    };
+    Some((SHELL - role_delta - phase_delta - provenance_delta, text))
+}
+
 /// Count encoded payload bytes without allocating a second copy of record data.
 struct ByteCounter {
     remaining: usize,
@@ -613,5 +821,114 @@ impl std::io::Write for ByteCounter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod exact_dense_append_tests {
+    use super::*;
+    use crate::{
+        domain::{ExecutionId, RecordId, SessionId, ThreadId, TurnId},
+        model_standard::{ContentPart, MessagePhase, MessageRole, PartProvenance},
+        storage::journal::{HistoryMutated, HistoryMutationKind},
+    };
+
+    #[test]
+    fn matches_compact_escaping_across_words_and_chunks() {
+        for offset in 0..16 {
+            for i in 0..=255 {
+                let ch = char::from_u32(i).unwrap();
+                let text = format!("{}{ch}{}", "a".repeat(offset), "z".repeat(31 - offset));
+                assert_eq!(
+                    compact_escape_extra(text.as_bytes()) + text.len() + 2,
+                    serde_json::to_vec(&text).unwrap().len(),
+                );
+            }
+        }
+        for text in [
+            "a".repeat(4096),
+            format!("{}\u{001f}東京🦀", "a".repeat(4095)),
+            "\0\"\\\u{0008}\t\n\r\u{000c}\u{001f}🦀".repeat(471),
+        ] {
+            let extras = text
+                .as_bytes()
+                .chunks(4096)
+                .map(compact_escape_extra)
+                .sum::<usize>();
+            assert_eq!(
+                extras + text.len() + 2,
+                serde_json::to_vec(&text).unwrap().len()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_mixed_append_count_matches_serde_at_the_limit() {
+        let rows = (0..256)
+            .map(|i| {
+                let role = if i % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                };
+                let mut row = CanonicalMessage::text(role, "mixed \"\u{001f}東京🦀\t\\");
+                row.phase = match i % 3 {
+                    0 => None,
+                    1 => Some(MessagePhase::Commentary),
+                    _ => Some(MessagePhase::FinalAnswer),
+                };
+                row.parts[0].provenance = if i % 4 < 2 {
+                    PartProvenance::User
+                } else {
+                    PartProvenance::Model
+                };
+                if i % 13 == 0 {
+                    row.parts[0].payload = ContentPart::Reasoning {
+                        text: "reasoning \u{0008} and \\🌎".into(),
+                        signature: Some("retained".into()),
+                    };
+                }
+                row
+            })
+            .collect();
+        let records = [JournalRecord {
+            schema_version: u32::MAX,
+            record_id: RecordId::max(),
+            session_seq: u64::MAX,
+            timestamp_ms: i64::MIN,
+            session_id: SessionId::max(),
+            execution_id: Some(ExecutionId::from_uuid(Uuid::max())),
+            thread_id: Some(ThreadId::max()),
+            turn_id: Some(TurnId::max()),
+            entry: JournalEntry::HistoryMutated(HistoryMutated {
+                previous_revision: u64::MAX - 1,
+                new_revision: u64::MAX,
+                mutation: HistoryMutationKind::Append,
+                messages: rows,
+                compaction: None,
+                tool_results: Vec::new(),
+            }),
+        }];
+        let exact = serde_json::to_vec(&records[0]).unwrap().len();
+        for array in [false, true] {
+            let budget = exact + 2 * usize::from(array);
+            assert!(count_dense_append(&records, budget, array).unwrap().is_ok());
+            let original = if array {
+                serde_json::to_writer(ByteCounter::new(budget - 1), &records[..])
+            } else {
+                serde_json::to_writer(ByteCounter::new(budget - 1), &records[0])
+            }
+            .unwrap_err();
+            let counted = count_dense_append(&records, budget - 1, array)
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(counted.to_string(), original.to_string());
+            assert_eq!(counted.classify(), original.classify());
+            assert_eq!(counted.io_error_kind(), original.io_error_kind());
+            assert_eq!(
+                (counted.line(), counted.column()),
+                (original.line(), original.column())
+            );
+        }
     }
 }

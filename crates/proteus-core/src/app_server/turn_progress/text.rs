@@ -44,7 +44,17 @@ impl TextSlots {
 // existing allocation when possible, but don't retain slack from the stream.
 fn replace_final_text(current: &mut String, text: &str) {
     if text.len() <= current.capacity() {
-        text.clone_into(current);
+        let prefix = if text.len() >= 64 * 1024 && current.len() >= 64 * 1024 {
+            display_completion_prefix(current, text)
+        } else {
+            0
+        };
+        if prefix == 0 {
+            text.clone_into(current);
+        } else {
+            current.truncate(prefix);
+            current.push_str(&text[prefix..]);
+        }
         current.shrink_to_fit();
     } else {
         // The authoritative value will not fit; the old streamed bytes
@@ -52,6 +62,23 @@ fn replace_final_text(current: &mut String, text: &str) {
         drop(std::mem::take(current));
         *current = text.to_owned();
     }
+}
+
+fn display_completion_prefix(current: &str, text: &str) -> usize {
+    let shared = current.len().min(text.len());
+    let blocks = current.as_bytes()[..shared]
+        .chunks(4_096)
+        .zip(text.as_bytes()[..shared].chunks(4_096));
+    let mut prefix = 0;
+    for (old, new) in blocks {
+        if old != new {
+            break;
+        }
+        prefix += old.len();
+    }
+    // A matching byte block can end inside a UTF-8 scalar. Both strings
+    // share these bytes, so rounding down is a boundary in each.
+    text.floor_char_boundary(prefix)
 }
 
 // Only new bytes advance a stream. Gaps and conflicts wait for a matching
@@ -134,18 +161,67 @@ impl TurnProgress {
             self.messages.push(row);
         } else {
             self.messages.insert(index, row);
-            self.reindex_root_tools(index);
+            self.reposition_root_tools::<true>(index);
             self.shift_root_subagent_rows(index, true);
         }
-        self.reindex_text_suffix(index);
+        self.reposition_text_slots::<true>(index);
         Some(index)
     }
 
-    fn reindex_text_suffix(&mut self, start: usize) {
-        if let Some(index) = &mut self.text_slots {
-            for (offset, row) in self.messages[start..].iter().enumerate() {
+    fn reposition_root_tools<const INSERTED: bool>(&mut self, start: usize) {
+        let Some(tools) = &mut self.root_tool_rows else {
+            return;
+        };
+        let suffix = self.messages.len() - start;
+        if suffix < 128 || tools.capacity() > suffix.saturating_mul(2) {
+            // A small affected suffix is cheaper than walking the index.
+            super::index_root_tools(tools, &self.messages, start);
+            return;
+        }
+        // A reasoning edit moves tool rows but cannot add or remove one.
+        // Shift the existing latest position, even when the same ID appears
+        // earlier. This preserves the tool owner and avoids rehashing its ID.
+        for row in tools.values_mut() {
+            if *row >= start {
+                if INSERTED {
+                    *row += 1;
+                } else {
+                    debug_assert!(*row > start, "removed row was reasoning");
+                    *row -= 1;
+                }
+            }
+        }
+    }
+
+    fn reposition_text_slots<const INSERTED: bool>(&mut self, start: usize) {
+        let Some(index) = &mut self.text_slots else {
+            return;
+        };
+        let suffix = &self.messages[start..];
+        if suffix.len() < INDEX_AFTER_ROWS || index.0.capacity() > suffix.len().saturating_mul(2) {
+            for (offset, row) in suffix.iter().enumerate() {
                 index.note(row, start + offset);
             }
+            return;
+        }
+
+        // ensure_text_row is the only producer of indexed (id, role) rows:
+        // a lookup either finds that unique slot or creates it. Blank reasoning
+        // clears its slot before this shift. Other rows only change positions.
+        for positions in index.0.values_mut() {
+            for position in positions {
+                if *position != NO_ROW && *position >= start {
+                    if INSERTED {
+                        *position += 1;
+                    } else {
+                        debug_assert!(*position > start, "removed text slot was cleared");
+                        *position -= 1;
+                    }
+                }
+            }
+        }
+        if INSERTED {
+            index.note(&suffix[0], start);
         }
     }
 
@@ -198,8 +274,8 @@ impl TurnProgress {
             if let Some(slots) = &mut self.text_slots {
                 slots.remove(&removed);
             }
-            self.reindex_text_suffix(index);
-            self.reindex_root_tools(index);
+            self.reposition_text_slots::<false>(index);
+            self.reposition_root_tools::<false>(index);
             self.shift_root_subagent_rows(index, false);
             self.streaming_rows.remove(index);
             return;
@@ -214,4 +290,49 @@ impl TurnProgress {
         }
         self.set_streaming(index, offset.is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_reasoning_edits_keep_every_text_slot_at_the_current_row() {
+    fn check(progress: &TurnProgress) {
+        let mut rebuilt = TextSlots::default();
+        for (position, row) in progress.messages.iter().enumerate() {
+            let Some(id) = row.message_id else { continue };
+            let Some(role) = role_slot(&row.role) else {
+                continue;
+            };
+            assert_eq!(
+                rebuilt.0.get(&id).map_or(NO_ROW, |slots| slots[role]),
+                NO_ROW,
+                "each text role must have a unique slot per message"
+            );
+            rebuilt.note(row, position);
+        }
+        assert_eq!(progress.text_slots.as_ref().unwrap().0, rebuilt.0);
+    }
+
+    let id = MessageId::from_u128;
+    let mut progress = TurnProgress::default();
+    for n in 1..=640 {
+        progress.update_text(id(n), None, None, "answer", n as i64);
+        if n % 3 == 0 {
+            progress.update_reasoning(id(n), None, "known note", n as i64);
+        }
+    }
+    // First edits move a dense suffix; later edits keep the small-suffix
+    // path. Reopen the same ID after deletion, and update another text role.
+    for n in [1, 3, 19, 21, 399, 603, 639, 640] {
+        progress.update_reasoning(id(n), None, "  ", 1);
+        check(&progress);
+        progress.update_reasoning(id(n), Some(0), "new 🦀 note", 2);
+        progress.update_text(id(633), None, Some(6), "!", 3);
+        check(&progress);
+        progress.update_reasoning(id(n), None, "  ", 4);
+        check(&progress);
+    }
+    progress.finish_started_turn();
+    assert!(progress.text_slots.is_none());
+    progress.update_text(id(1), None, None, "next turn", 5);
+    assert_eq!(progress.messages[0].text, "next turn");
 }

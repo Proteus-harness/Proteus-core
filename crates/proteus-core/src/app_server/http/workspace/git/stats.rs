@@ -34,21 +34,12 @@ pub(super) fn annotate(
     // An empty view or one with only untracked files cannot use numstat.
     if entries.iter().any(|entry| !entry.untracked()) {
         let output = tracked_numstat(root, head)?;
-        let counts = if output.success || output.truncated {
-            visible_numstat(
-                &output.bytes,
-                truncated,
-                entries
-                    .iter()
-                    .filter(|entry| !entry.untracked())
-                    .map(|entry| entry.path.as_str()),
-            )
+        if output.success || output.truncated {
+            apply_tracked_counts(entries, &output.bytes, truncated);
         } else {
-            HashMap::new()
-        };
-        for entry in entries.iter_mut().filter(|entry| !entry.untracked()) {
-            let lines = counts.get(entry.path.as_str()).copied().flatten();
-            set_line_counts(entry, lines);
+            for entry in entries.iter_mut().filter(|entry| !entry.untracked()) {
+                set_line_counts(entry, None);
+            }
         }
         // Both the raw numstat and its borrowed index die here. A long
         // untracked file read no longer holds the tracked listing in memory.
@@ -60,6 +51,81 @@ pub(super) fn annotate(
         set_line_counts(entry, lines);
     }
     Ok(())
+}
+
+pub(super) fn apply_tracked_counts(entries: &mut [Change], bytes: &[u8], truncated: bool) {
+    const ORDERED_MIN_ROWS: usize = 64;
+    if entries.len() >= ORDERED_MIN_ROWS {
+        let tracked = entries
+            .iter()
+            .position(Change::untracked)
+            .unwrap_or(entries.len());
+        // Only ordered, distinct display names support a straight merge.
+        // Tracked and untracked records usually arrive in separate runs.
+        if tracked >= ORDERED_MIN_ROWS
+            && entries[..tracked]
+                .windows(2)
+                .all(|pair| pair[0].path < pair[1].path)
+            && entries[tracked..].iter().all(Change::untracked)
+        {
+            merge_ordered_counts(&mut entries[..tracked], bytes, truncated);
+            return;
+        }
+    }
+
+    let counts = visible_numstat(
+        bytes,
+        truncated,
+        entries
+            .iter()
+            .filter(|entry| !entry.untracked())
+            .map(|entry| entry.path.as_str()),
+    );
+    for entry in entries.iter_mut().filter(|entry| !entry.untracked()) {
+        set_line_counts(entry, counts.get(entry.path.as_str()).copied().flatten());
+    }
+}
+
+fn merge_ordered_counts(entries: &mut [Change], bytes: &[u8], truncated: bool) {
+    for entry in &mut *entries {
+        set_line_counts(entry, None);
+    }
+
+    let mut records = numstat_records(bytes);
+    let mut previous: Option<Cow<'_, str>> = None;
+    let mut index = 0;
+    while let Some((path, fields)) = records.next() {
+        if previous
+            .as_deref()
+            .is_some_and(|previous| previous > path.as_ref())
+        {
+            // A rename, ordering race, or lossy display name can break
+            // alignment. Index only the unread suffix and override any
+            // earlier match, including a final binary count.
+            let tail = visible_numstat_records(
+                std::iter::once((path, fields)).chain(records),
+                truncated,
+                entries.iter().map(|entry| entry.path.as_str()),
+            );
+            for entry in entries {
+                if let Some(&counts) = tail.get(entry.path.as_str()) {
+                    set_line_counts(entry, counts);
+                }
+            }
+            return;
+        }
+        while entries
+            .get(index)
+            .is_some_and(|entry| entry.path.as_str() < path.as_ref())
+        {
+            index += 1;
+        }
+        if let Some(entry) = entries.get_mut(index).filter(|entry| entry.path == path) {
+            set_line_counts(entry, numstat_counts(fields));
+        }
+        // Keep the cursor at an equal name: the last duplicate wins.
+        previous = Some(path);
+    }
 }
 
 fn set_line_counts(entry: &mut Change, lines: LineCounts) {
@@ -101,25 +167,30 @@ pub(super) fn visible_numstat<'bytes, 'path>(
     truncated: bool,
     paths: impl Iterator<Item = &'path str>,
 ) -> HashMap<Cow<'bytes, str>, LineCounts> {
+    visible_numstat_records(numstat_records(bytes), truncated, paths)
+}
+
+fn visible_numstat_records<'bytes, 'path>(
+    records: impl Iterator<Item = (Cow<'bytes, str>, [&'bytes str; 2])>,
+    truncated: bool,
+    paths: impl Iterator<Item = &'path str>,
+) -> HashMap<Cow<'bytes, str>, LineCounts> {
     if !truncated {
-        return parse_matching_numstat(bytes, |_| true);
+        return parse_matching_numstat(records, |_| true);
     }
     let mut visible = HashSet::with_capacity(paths.size_hint().1.unwrap_or(0));
     visible.extend(paths);
-    parse_matching_numstat(bytes, |path| visible.contains(path))
+    parse_matching_numstat(records, |path| visible.contains(path))
 }
 
 /// `-z` numstat keyed by the new path; a record cut at the output cap is dropped.
-fn parse_matching_numstat(
-    bytes: &[u8],
+fn parse_matching_numstat<'a>(
+    records: impl Iterator<Item = (Cow<'a, str>, [&'a str; 2])>,
     mut include: impl FnMut(&str) -> bool,
-) -> HashMap<Cow<'_, str>, LineCounts> {
+) -> HashMap<Cow<'a, str>, LineCounts> {
     let mut counts = HashMap::new();
-    let mut records = complete_records(bytes);
-    while let Some(record) = records.next() {
-        if let Some((path, fields)) = numstat_record(record, &mut records)
-            && include(path.as_ref())
-        {
+    for (path, fields) in records {
+        if include(path.as_ref()) {
             counts.insert(path, numstat_counts(fields));
         }
     }
@@ -149,7 +220,19 @@ fn numstat_record<'a>(
     records: &mut impl Iterator<Item = &'a [u8]>,
 ) -> Option<(Cow<'a, str>, [&'a str; 2])> {
     let record = std::str::from_utf8(record).ok()?;
-    let [added, deleted, path] = super::take_fields(record.splitn(3, '\t'))?;
+    // Git usually reports single-digit counts in the worktree view. Both
+    // separators and ASCII field boundaries are proved before slicing.
+    let [added, deleted, path] = match record.as_bytes() {
+        [b'0'..=b'9' | b'-', b'\t', b'0'..=b'9' | b'-', b'\t', ..] => {
+            [&record[..1], &record[2..3], &record[4..]]
+        }
+        _ => {
+            let first = memchr::memchr(b'\t', record.as_bytes())?;
+            let rest = &record[first + 1..];
+            let second = memchr::memchr(b'\t', rest.as_bytes())?;
+            [&record[..first], &rest[..second], &rest[second + 1..]]
+        }
+    };
     let path = if path.is_empty() {
         // A rename: the source and destination follow as separate records.
         records.next()?;
@@ -230,11 +313,35 @@ mod tests {
     #[test]
     fn limited_numstat_keeps_last_counts_and_complete_rename_destinations() {
         let bytes = b"2\t1\tvisible\x003\t4\texcluded\x00-\t-\tvisible\x005\t6\t\x00old\x00new\x007\t8\tcut";
-        let limited =
-            parse_matching_numstat(bytes, |path| matches!(path, "visible" | "new" | "cut"));
+        let limited = parse_matching_numstat(numstat_records(bytes), |path| {
+            matches!(path, "visible" | "new" | "cut")
+        });
         assert_eq!(limited.len(), 2);
         assert_eq!(limited.get("visible"), Some(&None));
         assert_eq!(limited.get("new"), Some(&Some((5, 6))));
+    }
+
+    #[test]
+    fn compact_numstat_header_preserves_rename_binary_and_fallback() {
+        let raw = b"1\t0\tname\twith-tab\0-\t-\tbinary\0\
+            2\t3\t\0rename-source\0new\xff\0\
+            15\t45\twide\0+4\t0003\tsigned\0\
+            1\t0\tinvalid\xff\0\t0\tempty-field\0\
+            9\t5\tincomplete";
+        let rows: Vec<_> = numstat_records(raw)
+            .map(|(path, fields)| (path, numstat_counts(fields)))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Cow::Borrowed("name\twith-tab"), Some((1, 0))),
+                (Cow::Borrowed("binary"), None),
+                (Cow::Owned("new\u{fffd}".to_string()), Some((2, 3))),
+                (Cow::Borrowed("wide"), Some((15, 45))),
+                (Cow::Borrowed("signed"), Some((4, 3))),
+                (Cow::Borrowed("empty-field"), None),
+            ]
+        );
     }
 
     #[test]

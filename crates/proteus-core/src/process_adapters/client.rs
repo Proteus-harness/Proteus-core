@@ -261,14 +261,32 @@ impl ProcessExportClient {
         P: Serialize,
         R: DeserializeOwned,
     {
+        self.invoke_blocking_with(method, params, serde_json::from_value)
+    }
+
+    pub(super) fn invoke_blocking_with<P: Serialize, R>(
+        &self,
+        method: &str,
+        params: &P,
+        decode_value: impl FnOnce(Value) -> serde_json::Result<R>,
+    ) -> Result<R> {
         let value = self.encode(method, params)?;
-        self.invoke_blocking_value(method, value)
+        self.invoke_blocking_value_with(method, value, decode_value)
     }
 
     pub(super) fn invoke_blocking_value<R: DeserializeOwned>(
         &self,
         method: &str,
         value: Value,
+    ) -> Result<R> {
+        self.invoke_blocking_value_with(method, value, serde_json::from_value)
+    }
+
+    fn invoke_blocking_value_with<R>(
+        &self,
+        method: &str,
+        value: Value,
+        decode_value: impl FnOnce(Value) -> serde_json::Result<R>,
     ) -> Result<R> {
         let terminal = match current_parent(&self.broker) {
             Some(parent) => self.broker.invoke_nested_blocking(
@@ -283,7 +301,7 @@ impl ProcessExportClient {
                 .invoke_blocking(&self.target, method, value, self.timeout),
         }
         .with_context(|| self.invocation_context(method))?;
-        self.decode(method, terminal)
+        self.decode_with(method, terminal, decode_value)
     }
 
     pub fn module_id(&self) -> &str {
@@ -382,8 +400,17 @@ impl ProcessExportClient {
         method: &str,
         terminal: InvocationTerminal,
     ) -> Result<R> {
+        self.decode_with(method, terminal, serde_json::from_value)
+    }
+
+    fn decode_with<R>(
+        &self,
+        method: &str,
+        terminal: InvocationTerminal,
+        decode_value: impl FnOnce(Value) -> serde_json::Result<R>,
+    ) -> Result<R> {
         let value = terminal_value(terminal, self.module_id(), method)?;
-        match serde_json::from_value(value) {
+        match decode_value(value) {
             Ok(response) => Ok(response),
             Err(error) => {
                 let _ = self.broker.reset();

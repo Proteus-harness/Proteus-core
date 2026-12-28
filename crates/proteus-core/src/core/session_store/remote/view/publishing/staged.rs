@@ -67,6 +67,23 @@ pub(super) type ResultPages =
 
 const READ_WINDOW_BYTES: usize = 64 * 1024;
 
+// The serializer caps the whole staged file at MAX_STAGE_BYTES. Keep
+// just the on-disk coordinates narrow; the independent digest is unchanged.
+#[derive(Clone, Copy)]
+struct RowLocation(u32, u32);
+
+impl RowLocation {
+    fn within_stage_budget(start: usize, bytes: usize) -> Self {
+        const _: () = assert!(MAX_STAGE_BYTES <= u32::MAX as usize);
+        debug_assert!(start <= MAX_STAGE_BYTES && bytes <= MAX_STAGE_BYTES - start);
+        Self(start as u32, bytes as u32)
+    }
+
+    fn coordinates(self) -> (usize, usize) {
+        (self.0 as usize, self.1 as usize)
+    }
+}
+
 pub(crate) struct Staged {
     // The shell file stores null for these results. Keep the verified output
     // and its extra serialized length together for reads and window sizing.
@@ -75,7 +92,7 @@ pub(crate) struct Staged {
     file: File,
     #[cfg(not(unix))]
     file: Mutex<File>,
-    offsets: Vec<(usize, usize, Digest)>,
+    offsets: Vec<(RowLocation, Digest)>,
     pub(super) users: Vec<usize>,
     pub(in super::super) tools: BTreeMap<String, usize>,
     compact_text: bool,
@@ -451,7 +468,7 @@ impl Staged {
             if row.preview_input().0 {
                 users.push(index);
             }
-            offsets.push((start, len, checksum));
+            offsets.push((RowLocation::within_stage_budget(start, len), checksum));
             start += len;
         }
         let file = file.into_inner().ok()?;
@@ -478,7 +495,7 @@ impl Staged {
         self.offsets
             .get(index)
             .filter(|_| self.compact_text)
-            .map(|&(_, bytes, _)| bytes)
+            .map(|(location, _)| location.coordinates().1)
     }
 
     pub(in super::super) fn read(&self, index: usize) -> Option<AppTranscriptMessage> {
@@ -490,7 +507,8 @@ impl Staged {
         index: usize,
         scratch: &mut Vec<u8>,
     ) -> Option<AppTranscriptMessage> {
-        let &(start, bytes, expected) = self.offsets.get(index)?;
+        let (location, expected) = self.offsets.get(index)?;
+        let (start, bytes) = location.coordinates();
         // Reuse normal row storage, but do not carry a huge exceptional row
         // through the rest of a page or a background publication.
         let mut oversized = Vec::new();
@@ -504,7 +522,7 @@ impl Staged {
         }
         let data = &mut data[..bytes];
         self.read_at(start, data)?;
-        self.decode_row(index, data, &expected)
+        self.decode_row(index, data, expected)
     }
 
     fn decode_row(
@@ -539,13 +557,15 @@ impl Staged {
     }
 
     fn read_window_bounds(&self, start: usize, end: usize) -> Option<(usize, Range<usize>)> {
-        let &(offset, bytes, _) = self.offsets.get(start)?;
+        let (location, _) = self.offsets.get(start)?;
+        let (offset, bytes) = location.coordinates();
         let mut stop = offset.checked_add(bytes)?;
         if bytes > READ_WINDOW_BYTES {
             return None;
         }
         let mut next = start + 1;
-        for &(row_offset, bytes, _) in self.offsets.get(next..end.min(self.len()))? {
+        for (location, _) in self.offsets.get(next..end.min(self.len()))? {
+            let (row_offset, bytes) = location.coordinates();
             let row_end = row_offset.checked_add(bytes)?;
             if row_offset != stop || row_end - offset > READ_WINDOW_BYTES {
                 break;
@@ -590,7 +610,8 @@ impl Staged {
                 }
             }
             if rows_in_window.contains(&index) {
-                let (offset, bytes, expected) = self.offsets.get(index)?;
+                let (location, expected) = self.offsets.get(index)?;
+                let (offset, bytes) = location.coordinates();
                 let start = offset - buffered_from;
                 self.decode_row(index, scratch.get(start..start + bytes)?, expected)
             } else {
@@ -624,7 +645,8 @@ impl Staged {
             let mut budget = 4 * 1024 * 1024usize;
             for index in range.clone().rev() {
                 let extra = self.results.get(&index).map_or(0, |(_, bytes)| *bytes);
-                let Some(left) = budget.checked_sub(self.offsets[index].1.saturating_add(extra))
+                let Some(left) =
+                    budget.checked_sub(self.offsets[index].0.coordinates().1.saturating_add(extra))
                 else {
                     range.start = (index + 1).min(range.end - 1);
                     break;
@@ -677,7 +699,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let archive = Staged::write(&DisplayRows::Full(rows.clone())).unwrap();
-        assert!(archive.offsets[78].1 > READ_WINDOW_BYTES);
+        assert!(archive.offsets[78].0.coordinates().1 > READ_WINDOW_BYTES);
         assert!(archive.read_window_bounds(0, 78).unwrap().1.len() <= READ_WINDOW_BYTES);
         assert!(archive.read_window_bounds(78, 100).is_none());
 
@@ -705,7 +727,7 @@ mod tests {
     fn failed_batch_reads_and_a_bad_middle_digest_preserve_individual_results() {
         let rows = (0..5).map(|n| sample_row(format!("row {n}"))).collect();
         let archive = Staged::write(&DisplayRows::Full(rows)).unwrap();
-        let bad_start = archive.offsets[1].0 as u64;
+        let bad_start = archive.offsets[1].0.coordinates().0 as u64;
         assert_eq!(archive.file.write_at(b"[", bad_start).unwrap(), 1);
         let expected = vec![
             Some("row 0".into()),
@@ -726,7 +748,7 @@ mod tests {
         // the truncation still succeed just as on a direct row read.
         archive
             .file
-            .set_len(archive.offsets[4].0 as u64 + 1)
+            .set_len(archive.offsets[4].0.coordinates().0 as u64 + 1)
             .unwrap();
         let mut expected = expected;
         expected[4] = None;
@@ -746,7 +768,10 @@ mod tests {
                 let bytes = serde_json::to_vec(&row).unwrap();
                 let start = file.stream_position().unwrap() as usize;
                 file.write_all(&bytes).unwrap();
-                (start, bytes.len(), digest(&SHA256, &bytes))
+                (
+                    RowLocation::within_stage_budget(start, bytes.len()),
+                    digest(&SHA256, &bytes),
+                )
             })
             .collect();
         cursor.seek(SeekFrom::Start(7)).unwrap();
@@ -810,7 +835,7 @@ mod tests {
         assert_eq!(stage.compact_row_bytes(stage.len()), None);
 
         // A certified length is not a substitute for reading and checking the row.
-        let start = stage.offsets[1].0 as u64;
+        let start = stage.offsets[1].0.coordinates().0 as u64;
         stage.file.write_all_at(b"[", start).unwrap();
         assert!(stage.read(1).is_none());
     }

@@ -45,7 +45,7 @@ fn add_value_len(value: &Value, bytes: usize, depth: usize) -> Option<usize> {
                 .checked_add(fields.len())?
                 .checked_add(fields.len().saturating_sub(1))?;
             fields.iter().try_fold(bytes, |bytes, (key, row)| {
-                add_value_len(row, add_string_len(key, bytes)?, depth - 1)
+                add_value_len(row, add_key_len(key, bytes)?, depth - 1)
             })
         }
         // Serde owns float spellings and arbitrary_precision number text.
@@ -64,13 +64,32 @@ fn starts_with_numbers(rows: &[Value]) -> bool {
         .is_some_and(|head| head.iter().all(Value::is_number))
 }
 
+fn add_key_len(text: &str, bytes: usize) -> Option<usize> {
+    // Plain short field names need neither escape counting nor 4 KiB chunks.
+    if text.len() <= 24 {
+        let (words, tail) = text.as_bytes().as_chunks::<8>();
+        if !words.iter().any(needs_escape)
+            && !tail
+                .iter()
+                .any(|byte| matches!(byte, 0..=31 | b'"' | b'\\'))
+        {
+            return bytes.checked_add(2 + text.len());
+        }
+    }
+    add_string_len(text, bytes)
+}
+
 fn add_string_len(text: &str, bytes: usize) -> Option<usize> {
     let count = bytes.checked_add(2)?.checked_add(text.len())?;
     text.as_bytes()
         .chunks(4_096)
         .try_fold(count, |count, chunk| {
             let (words, _) = chunk.as_chunks::<8>();
-            let plain = words.iter().position(needs_escape).unwrap_or(words.len()) * 8;
+            let plain = words
+                .iter()
+                .position(needs_escape_wide)
+                .unwrap_or(words.len())
+                * 8;
             // A JSON escape adds at most five bytes per input byte.
             let extras = chunk[plain..]
                 .iter()
@@ -94,6 +113,19 @@ fn needs_escape(bytes: &[u8; 8]) -> bool {
     any_zero(w & u64::from_ne_bytes([0xe0; 8]))
         || any_zero(w ^ u64::from_ne_bytes([b'"'; 8]))
         || any_zero(w ^ u64::from_ne_bytes([b'\\'; 8]))
+}
+
+fn needs_escape_wide(bytes: &[u8; 8]) -> bool {
+    fn zero_lanes(w: u64) -> u64 {
+        w.wrapping_sub(u64::from_ne_bytes([1; 8])) & !w
+    }
+    let w = u64::from_ne_bytes(*bytes);
+    // The long text scan folds all three tests before branching. Only their high bits can
+    // indicate an escaping byte; lower lane bits are discarded below.
+    let hits = zero_lanes(w & u64::from_ne_bytes([0xe0; 8]))
+        | zero_lanes(w ^ u64::from_ne_bytes([b'"'; 8]))
+        | zero_lanes(w ^ u64::from_ne_bytes([b'\\'; 8]));
+    hits & u64::from_ne_bytes([0x80; 8]) != 0
 }
 
 #[derive(Default)]

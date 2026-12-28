@@ -193,7 +193,7 @@ impl io::Write for PreviewPrefix {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
         let text = if self.chars == 0 {
-            text.trim_start()
+            trim_preview_start(text)
         } else {
             text
         };

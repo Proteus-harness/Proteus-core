@@ -53,13 +53,13 @@ fn staged_large_compact_text_is_readable_next_to_small_rows() {
         let actual = stage.read(i).unwrap();
         assert_eq!(&actual.text, expected);
         let wire = serde_json::to_vec(&actual).unwrap();
-        assert_eq!(stage.offsets[i].1, wire.len());
-        assert_eq!(stage.offsets[i].2.as_ref(), digest(&SHA256, &wire).as_ref());
+        let (location, checksum) = &stage.offsets[i];
+        let (start, bytes) = location.coordinates();
+        assert_eq!(bytes, wire.len());
+        assert_eq!(checksum.as_ref(), digest(&SHA256, &wire).as_ref());
         if i > 0 {
-            assert_eq!(
-                stage.offsets[i].0,
-                stage.offsets[i - 1].0 + stage.offsets[i - 1].1
-            );
+            let (previous_start, previous_bytes) = stage.offsets[i - 1].0.coordinates();
+            assert_eq!(start, previous_start + previous_bytes);
         }
     }
     assert_eq!(stage.users, [0]);
@@ -147,4 +147,18 @@ fn pending_prefix_round_trips_and_rejects_damaged_storage() {
     let mut long = stage();
     long.file.write_all(b" ").unwrap();
     assert!(long.read().is_none());
+}
+
+#[test]
+fn staged_location_represents_the_full_checked_file_budget() {
+    for (start, bytes) in [
+        (0, MAX_STAGE_BYTES),
+        (MAX_STAGE_BYTES - 1, 1),
+        (MAX_STAGE_BYTES, 0),
+    ] {
+        assert_eq!(
+            RowLocation::within_stage_budget(start, bytes).coordinates(),
+            (start, bytes),
+        );
+    }
 }

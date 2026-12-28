@@ -65,6 +65,59 @@ fn outer_receipt_pairs(rows: &[CanonicalMessage]) -> impl Iterator<Item = &[Cano
     pairs.clone().take(32).chain(pairs.rev().take(32))
 }
 
+// A projection missing most receipts should not search the ordered map for
+// every old tool result. The fixed scratch filter only rejects definite
+// misses; present bits still go through the full pair and identity checks.
+#[inline(never)]
+fn collect_older_sparse_receipts(
+    rows: &[CanonicalMessage],
+    steps: &ModelSteps,
+    selected: &mut ModelSteps,
+) -> bool {
+    const BUCKETS: usize = 8192;
+    let bucket = |id: crate::domain::MessageId| {
+        let bytes = id.as_bytes();
+        u16::from_le_bytes([bytes[14], bytes[15]]) & (BUCKETS as u16 - 1)
+    };
+
+    // Avoid preparing the filter for old text-heavy histories.
+    let mut sample = [0_u16; 64];
+    let mut tried = 0;
+    for (slot, pair) in sample.iter_mut().zip(
+        outer_receipt_pairs(rows)
+            .filter(|pair| pair[0].role == MessageRole::Assistant && ends_in_tool(pair)),
+    ) {
+        *slot = bucket(pair[0].id);
+        tried += 1;
+    }
+    if tried < 8 {
+        return false;
+    }
+
+    let mut possible = [0_u64; BUCKETS / 64];
+    for &id in steps.keys() {
+        let bit = usize::from(bucket(id));
+        possible[bit / 64] |= 1 << (bit % 64);
+    }
+    let has_bucket = |key: u16| {
+        let bit = usize::from(key);
+        possible[bit / 64] & (1 << (bit % 64)) != 0
+    };
+    let misses = sample[..tried]
+        .iter()
+        .filter(|&&key| !has_bucket(key))
+        .count();
+    if misses * 2 < tried {
+        return false;
+    }
+
+    let candidates = rows
+        .windows(2)
+        .filter(|pair| ends_in_tool(pair) && has_bucket(bucket(pair[0].id)));
+    collect_receipts(candidates, steps, selected);
+    true
+}
+
 fn ends_in_tool(pair: &[CanonicalMessage]) -> bool {
     pair[1].role == MessageRole::Tool
 }
@@ -204,6 +257,9 @@ impl ModelContextState {
                 && match self.steps.len() {
                     1 => collect_older_single_receipt(older, &self.steps, &mut selected),
                     2..=64 => collect_older_few_receipts(older, &self.steps, &mut selected),
+                    n @ 65..=2048 if older.len() >= 2048 && older.len() / 8 >= n => {
+                        collect_older_sparse_receipts(older, &self.steps, &mut selected)
+                    }
                     _ => false,
                 };
             if !used_filter {
@@ -406,6 +462,63 @@ mod receipt_window_tests {
     use super::*;
     use crate::contracts::HISTORY_REF_KEY;
     use crate::model_standard::HistoryPages;
+
+    #[test]
+    fn wide_sparse_receipts_keep_duplicate_and_reference_rules() {
+        let tool = CanonicalMessage::text(MessageRole::Tool, "result");
+        let assistant = CanonicalMessage::text(MessageRole::Assistant, "work");
+        let reference = serde_json::json!({ (HISTORY_REF_KEY): "00".repeat(32) });
+        let mut rows = Vec::new();
+        let mut facts = ModelSteps::new();
+        for i in 0..512_u128 {
+            facts.insert(
+                crate::domain::MessageId::from_u128(i),
+                ModelStepUsage {
+                    input: i as u32 + 1,
+                    cached: Some(1),
+                },
+            );
+        }
+        for i in 0..4096_u128 {
+            // Colliding buckets are not identities. Most other rows cannot
+            // match in the first place.
+            let key = if i % 67 == 0 { i % 512 } else { 512 + i % 1024 };
+            let id = crate::domain::MessageId::from_u128((1 << 63) | key);
+            rows.extend([assistant.clone().with_id(id), tool.clone()]);
+        }
+        let hit = assistant
+            .clone()
+            .with_id(crate::domain::MessageId::from_u128(10));
+        let cold = assistant
+            .clone()
+            .with_id(crate::domain::MessageId::from_u128(11));
+        let tail = assistant
+            .clone()
+            .with_id(crate::domain::MessageId::from_u128(12));
+        rows[970] = hit.clone();
+        rows[1000] = hit.clone();
+        rows[1002] = cold.clone().with_metadata(reference.clone());
+        rows[1004] = cold.clone();
+        rows[1005] = tool.clone().with_metadata(reference);
+        rows[1006] = cold;
+        rows[1006].role = MessageRole::User;
+        let end = rows.len();
+        rows[end - 2] = tail.clone();
+        let (older, _) = receipt_window_ranges(&rows);
+        let mut older_only = ModelSteps::new();
+        assert!(collect_older_sparse_receipts(
+            older,
+            &facts,
+            &mut older_only
+        ));
+        assert_eq!(older_only, ModelSteps::from([(hit.id, facts[&hit.id])]));
+        let expected = ModelSteps::from([(hit.id, facts[&hit.id]), (tail.id, facts[&tail.id])]);
+        let mut state = ModelContextState::default();
+        state.restore_steps(Some(facts));
+        assert_eq!(state.steps_for(&rows), Some(expected));
+        state.restore_steps(None);
+        assert_eq!(state.steps_for(&rows), None);
+    }
 
     #[test]
     fn a_single_older_receipt_keeps_role_and_reference_checks() {

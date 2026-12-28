@@ -42,30 +42,36 @@ impl SubmittedInput {
 }
 
 #[derive(Default)]
-enum StreamingRows {
-    #[default]
-    None,
-    One(usize),
-    // A conservative lower bound after late deltas overlap.
-    MultipleFrom(usize),
+struct StreamingRows {
+    start: usize,
+    // Exclusive upper bound, or zero for no live flags. Reopened rows can
+    // overlap, but rows after their latest position need not be touched.
+    end: usize,
 }
 
 impl StreamingRows {
     fn update(&mut self, index: usize, streaming: bool) {
-        *self = match (&*self, streaming) {
-            (Self::None, true) => Self::One(index),
-            (Self::One(first), true) if *first != index => Self::MultipleFrom((*first).min(index)),
-            (Self::MultipleFrom(first), true) => Self::MultipleFrom((*first).min(index)),
-            (Self::One(first), false) if *first == index => Self::None,
-            _ => return,
-        };
+        if streaming {
+            if self.end == 0 {
+                self.start = index;
+                self.end = index + 1;
+            } else if index < self.start {
+                self.start = index;
+            } else if index >= self.end {
+                self.end = index + 1;
+            }
+        } else if self.start == index && self.end == index + 1 {
+            *self = Self::default();
+        }
     }
 
     fn remove(&mut self, index: usize) {
-        match self {
-            Self::One(first) if *first == index => *self = Self::None,
-            Self::One(first) | Self::MultipleFrom(first) if index < *first => *first -= 1,
-            _ => {}
+        if index < self.end {
+            self.start -= usize::from(index < self.start);
+            self.end -= 1;
+            if self.start == self.end {
+                *self = Self::default();
+            }
         }
     }
 }
@@ -408,17 +414,16 @@ impl TurnProgress {
         self.text_slots = None;
         self.root_tool_rows = None;
         self.root_subagent_rows = Vec::new();
-        self.streaming_rows = StreamingRows::None;
+        self.streaming_rows = StreamingRows::default();
     }
 
     fn clear_streaming(&mut self) {
-        match std::mem::take(&mut self.streaming_rows) {
-            StreamingRows::None => {}
-            StreamingRows::One(index) => self.messages[index].streaming = false,
-            StreamingRows::MultipleFrom(start) => {
-                for message in &mut self.messages[start..] {
-                    message.streaming = false;
-                }
+        let StreamingRows { start, end } = std::mem::take(&mut self.streaming_rows);
+        if end == start + 1 {
+            self.messages[start].streaming = false;
+        } else if end != 0 {
+            for message in &mut self.messages[start..end] {
+                message.streaming = false;
             }
         }
     }
@@ -665,6 +670,13 @@ fn tool_result_text(result: &ToolResult) -> Cow<'_, str> {
         .or_else(|| (!result.output.is_empty()).then_some(result.output.as_str()))
         .map(Cow::Borrowed)
         .unwrap_or_else(|| {
+            if let [crate::domain::ToolContent::Text { text }] = result.content.as_slice()
+                && !text.is_empty()
+            {
+                // A single text item renders verbatim. Clip the borrowed
+                // body before the card makes its one exact-sized copy.
+                return Cow::Borrowed(truncate_utf8(text, MAX_SUBAGENT_TOOL_RESULT_BYTES));
+            }
             use bytes::BufMut;
             let mut prefix = Vec::new();
             let writer = (&mut prefix).limit(MAX_SUBAGENT_TOOL_RESULT_BYTES).writer();

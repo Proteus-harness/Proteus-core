@@ -248,7 +248,18 @@ pub(super) fn read_content<T: DeserializeOwned>(
 }
 
 fn read_content_value(store: &RemoteSessionStore, expected: &str) -> Option<Value> {
-    let value = pages::decode_singleton(read_value(store, &format!("display-data-{expected}"))?)?;
+    read_content_value_with_hint(store, expected, None)
+}
+
+fn read_content_value_with_hint(
+    store: &RemoteSessionStore,
+    expected: &str,
+    raw_len_hint: Option<usize>,
+) -> Option<Value> {
+    let value = pages::decode_singleton(
+        read_value(store, &format!("display-data-{expected}"))?,
+        raw_len_hint,
+    )?;
     (hash(&value).as_deref() == Some(expected)).then_some(value)
 }
 

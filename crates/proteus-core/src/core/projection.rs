@@ -30,7 +30,26 @@ pub(crate) struct Excluded {
 pub(super) struct Candidates {
     input_rows: usize,
     messages: Vec<MessageId>,
-    tools: Vec<(MessageId, String)>,
+    tools: ToolIdentities,
+}
+
+// Tool labels are temporary display evidence across BeforeModel. Keep their
+// UTF-8 bytes in one buffer instead of borrowing the request or cloning one
+// allocation per label; an omitted label is owned only when published.
+struct ToolIdentities {
+    entries: Vec<(MessageId, u32)>,
+    labels: String,
+}
+
+impl ToolIdentities {
+    fn iter(&self) -> impl Iterator<Item = (&MessageId, &str)> {
+        self.entries.iter().enumerate().map(|(index, (id, end))| {
+            let start = index
+                .checked_sub(1)
+                .map_or(0, |previous| self.entries[previous].1 as usize);
+            (id, &self.labels[start..*end as usize])
+        })
+    }
 }
 
 impl Candidates {
@@ -40,19 +59,35 @@ impl Candidates {
         }
         let mut budget = CALL_BYTES;
         let mut messages = Vec::new();
-        let mut tools = Vec::new();
-        for row in rows {
+        let mut tool_entries = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
             match row.role {
                 MessageRole::Assistant => messages.push(row.id),
                 MessageRole::Tool => {
-                    if let Some(id) = row.tool_call_id.as_ref().filter(|s| !s.is_empty()) {
-                        budget = budget.checked_sub(id.len())?;
-                        tools.push((row.id, id.clone()));
+                    if let Some(label) = row.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+                        budget = budget.checked_sub(label.len())?;
+                        tool_entries.push((row.id, position as u32));
                     }
                 }
                 _ => {}
             }
         }
+        // Reuse each selected row's ordinal as its byte end. Copy only those
+        // labels, once, instead of cloning each allocation or rescanning the
+        // unrelated messages. ROWS and CALL_BYTES bound both u32 positions.
+        let mut labels = String::with_capacity(CALL_BYTES - budget);
+        for (_, offset) in &mut tool_entries {
+            let label = rows[*offset as usize]
+                .tool_call_id
+                .as_deref()
+                .expect("captured tool label");
+            labels.push_str(label);
+            *offset = labels.len() as u32;
+        }
+        let tools = ToolIdentities {
+            entries: tool_entries,
+            labels,
+        };
         Some(Self {
             input_rows: rows.len(),
             messages,
@@ -65,7 +100,7 @@ impl Candidates {
     // any membership tables; a mismatch always uses the general projection.
     fn ordered_ids_survive(&self, after: &[CanonicalMessage]) -> bool {
         let mut messages = self.messages.as_slice();
-        let mut tools = self.tools.as_slice();
+        let mut tools = self.tools.entries.as_slice();
         if messages.is_empty() && tools.is_empty() {
             return true;
         }
@@ -141,15 +176,15 @@ impl Candidates {
         after: &[CanonicalMessage],
         retained: &HashSet<MessageId>,
     ) -> Option<Vec<String>> {
-        if self.tools.len() < 128 || after.len().saturating_add(32) < self.input_rows {
+        if self.tools.entries.len() < 128 || after.len().saturating_add(32) < self.input_rows {
             return None;
         }
         // Probe across the history, not just its ends: a hook can
         // rehost a wide middle block without changing the total length.
         // This is only an admission hint; verify every ID if it passes.
-        let stride = self.tools.len().div_ceil(64);
+        let stride = self.tools.entries.len().div_ceil(64);
         let mut probe_misses = 0;
-        for (id, _) in self.tools.iter().step_by(stride) {
+        for (id, _) in self.tools.entries.iter().step_by(stride) {
             if !retained.contains(id) {
                 probe_misses += 1;
                 if probe_misses >= 3 {
@@ -157,15 +192,24 @@ impl Candidates {
                 }
             }
         }
+        self.collect_sparse_omission_labels(after, retained)
+    }
+
+    // Keep the bounded label-order scratch off the unchanged-view path.
+    #[inline(never)]
+    fn collect_sparse_omission_labels(
+        &self,
+        after: &[CanonicalMessage],
+        retained: &HashSet<MessageId>,
+    ) -> Option<Vec<String>> {
         let mut candidates = HashMap::new();
+        let mut missing_labels = [""; MAX_SPARSE_TOOL_OMISSIONS];
         let mut missing = 0;
-        for (id, call) in &self.tools {
+        for (id, call) in self.tools.iter() {
             if !retained.contains(id) {
+                *missing_labels.get_mut(missing)? = call;
                 missing += 1;
-                if missing > MAX_SPARSE_TOOL_OMISSIONS {
-                    return None;
-                }
-                candidates.insert(call.as_str(), 0u8);
+                candidates.insert(call, 0u8);
             }
         }
         if candidates.is_empty() {
@@ -173,8 +217,8 @@ impl Candidates {
         }
         // A call repeated in the old input or present on a replacement tool
         // row is still ambiguous, even when its message ID was removed.
-        for (_, call) in &self.tools {
-            if let Some(count) = candidates.get_mut(call.as_str()) {
+        for (_, call) in self.tools.iter() {
+            if let Some(count) = candidates.get_mut(call) {
                 *count = (*count + 1).min(2);
             }
         }
@@ -187,10 +231,11 @@ impl Candidates {
             return Some(Vec::new());
         }
         Some(
-            self.tools
+            missing_labels[..missing]
                 .iter()
-                .filter(|(_, call)| candidates.get(call.as_str()) == Some(&1))
-                .map(|(_, call)| call.clone())
+                .copied()
+                .filter(|call| candidates.get(call) == Some(&1))
+                .map(str::to_owned)
                 .collect(),
         )
     }
@@ -204,11 +249,14 @@ impl Candidates {
         // reused ID must never decorate an unrelated, still visible result.
         let mut once = HashSet::new();
         let mut ambiguous = HashSet::new();
-        for (_, call) in &self.tools {
+        for (_, call) in self.tools.iter() {
             if !once.insert(call) {
-                ambiguous.insert(call.as_str());
+                ambiguous.insert(call);
             }
         }
+        // The first-seen index has no readers after finding duplicate labels.
+        // Release it before the set of still-visible labels grows.
+        drop(once);
         // A hook can substitute a new row under the old provider call ID.
         // Its result is still represented even though the row ID changed.
         for row in after.iter().filter(|row| row.role == MessageRole::Tool) {
@@ -218,8 +266,8 @@ impl Candidates {
         }
         self.tools
             .iter()
-            .filter(|(id, call)| !retained.contains(id) && !ambiguous.contains(call.as_str()))
-            .map(|(_, call)| call.clone())
+            .filter(|(id, call)| !retained.contains(id) && !ambiguous.contains(call))
+            .map(|(_, call)| call.to_owned())
             .collect()
     }
 }
@@ -316,6 +364,38 @@ mod tests {
         assert!(restored.messages.is_empty() && restored.tools.is_empty());
         assert!(Candidates::capture(&[tool(&"a".repeat(CALL_BYTES + 1))]).is_none());
     }
+    #[test]
+    fn packed_tool_labels_keep_byte_boundaries_uniqueness_and_the_input_limit() {
+        let labels = ["multi🦀byte", "", "1", "多字节", "same", "same", "more🦀"];
+        let rows: Vec<_> = labels
+            .into_iter()
+            .map(|label| {
+                CanonicalMessage::text(MessageRole::Tool, "result")
+                    .with_tool_call_id(label.to_owned())
+            })
+            .collect();
+        let expected = [labels[0], labels[2], labels[3], labels[6]];
+        let before = Candidates::capture(&rows).unwrap();
+        assert_eq!(before.removed(&[]).tools, expected);
+        let after = [CanonicalMessage::text(MessageRole::Tool, "updated")
+            .with_tool_call_id(labels[3].to_owned())];
+        assert_eq!(
+            Candidates::capture(&rows).unwrap().removed(&after).tools,
+            [labels[0], labels[2], labels[6]]
+        );
+
+        let exact = "ä".repeat(CALL_BYTES / 2);
+        let limit =
+            CanonicalMessage::text(MessageRole::Tool, "upper bound").with_tool_call_id(exact);
+        let before = Candidates::capture(std::slice::from_ref(&limit)).unwrap();
+        assert_eq!(before.removed(&[]).tools[0].len(), CALL_BYTES);
+        assert!(Candidates::capture(&[limit, rows[0].clone()]).is_none());
+        let wide = CanonicalMessage::text(MessageRole::Tool, "wide label")
+            .with_tool_call_id("x".repeat(300_000));
+        let captured = Candidates::capture(&[wide, rows[0].clone()]).unwrap();
+        assert!(captured.tools.labels.capacity() < 301_000);
+    }
+
     #[test]
     fn sparse_omission_keeps_call_order_and_rejects_dupes_and_rehosts() {
         let tool = |call| CanonicalMessage::text(MessageRole::Tool, "read").with_tool_call_id(call);

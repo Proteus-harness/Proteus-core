@@ -1,6 +1,9 @@
 //! Materialize the ordinary model worker input without retaining all the
 //! owned canonical message bodies until the JSON array is complete.
-use proteus_contracts::{contracts::ProcessModelInput, model_standard::InstructionBlock};
+use proteus_contracts::{
+    contracts::{ModelInputEstimateRequest, ProcessModelInput},
+    model_standard::{CanonicalPart, ContentPart, InstructionBlock},
+};
 use serde_json::{Result, Value, to_value};
 
 const WIDE_INSTRUCTIONS_BYTES: usize = 64 * 1024;
@@ -86,6 +89,88 @@ fn encode_instruction(mut block: InstructionBlock) -> Result<Value> {
     to_value(block)
 }
 
+// Context estimation forwards opaque material without interpreting it. A
+// tight owned JSON leaf can supply the identical wire string directly.
+const ESTIMATE_TEXT_BYTES: usize = 128 * 1024;
+
+fn estimate_string(data: &Value) -> Option<Option<&str>> {
+    fn fits(value: &Value) -> bool {
+        matches!(value, Value::String(text) if
+            text.len() >= ESTIMATE_TEXT_BYTES && text.len() == text.capacity())
+    }
+    if let Value::Object(fields) = data {
+        if fields.len() > 8 {
+            return None;
+        }
+        fields.iter().find_map(|(key, value)| {
+            (key.len() <= 128 && fits(value)).then_some(Some(key.as_str()))
+        })
+    } else {
+        fits(data).then_some(None)
+    }
+}
+
+fn estimate_slot<'a>(data: &'a mut Value, field: Option<&str>) -> Option<&'a mut Value> {
+    match field {
+        Some(field) => data.get_mut(field),
+        None => Some(data),
+    }
+}
+
+pub(super) fn encode_input_estimate(mut request: ModelInputEstimateRequest) -> Result<Value> {
+    if !request.parts.iter().any(|part| {
+        matches!(&part.payload, ContentPart::Opaque { data, .. } if estimate_string(data).is_some())
+    }) {
+        return to_value(request);
+    }
+    let parts = std::mem::take(&mut request.parts);
+    let mut wire = to_value(&request)?;
+    let Some(slot) = wire
+        .get_mut("parts")
+        .and_then(Value::as_array_mut)
+        .filter(|parts| parts.is_empty())
+    else {
+        request.parts = parts;
+        return to_value(request);
+    };
+    slot.reserve_exact(parts.len());
+    for part in parts {
+        slot.push(encode_estimate_part(part)?);
+    }
+    Ok(wire)
+}
+
+fn encode_estimate_part(mut part: CanonicalPart) -> Result<Value> {
+    let ContentPart::Opaque { data, .. } = &mut part.payload else {
+        return to_value(part);
+    };
+    let Some(field) = estimate_string(data) else {
+        return to_value(part);
+    };
+    let field = field.map(str::to_owned);
+    let Some(Value::String(text)) = estimate_slot(data, field.as_deref()) else {
+        return to_value(part);
+    };
+    let text = std::mem::take(text);
+    let mut wire = to_value(&part)?;
+    if let Some(slot) = wire
+        .pointer_mut("/payload/Opaque/data")
+        .and_then(|data| estimate_slot(data, field.as_deref()))
+        .filter(|slot| slot.as_str() == Some(""))
+    {
+        *slot = Value::String(text);
+        return Ok(wire);
+    }
+    // A change in the canonical shape must not change the old serialization.
+    let ContentPart::Opaque { data, .. } = &mut part.payload else {
+        unreachable!("estimate body retains its part variant");
+    };
+    *estimate_slot(data, field.as_deref()).expect("body put back in its own slot") =
+        Value::String(text);
+    drop(wire);
+    to_value(part)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +181,60 @@ mod tests {
             InstructionKind, MessageRole, ModelOperation,
         },
     };
+
+    #[test]
+    fn owned_context_estimates_keep_wire_order_and_bounded_owners() {
+        use proteus_contracts::model_standard::{PartProvenance, PartScope};
+        use serde_json::json;
+        let format = "fixture.context";
+        for (width, slack, mode, expect_move) in [
+            (ESTIMATE_TEXT_BYTES - 1, false, 0, false),
+            (ESTIMATE_TEXT_BYTES, false, 0, true),
+            (ESTIMATE_TEXT_BYTES + 1, false, 1, true),
+            (3 * ESTIMATE_TEXT_BYTES, true, 1, false),
+            (2 * ESTIMATE_TEXT_BYTES, false, 2, false),
+        ] {
+            let mut text = "\n🦀 \\".repeat(width / 8);
+            text.truncate(text.floor_char_boundary(width));
+            text.extend(std::iter::repeat_n('x', width - text.len()));
+            text.shrink_to_fit();
+            if slack {
+                text.reserve_exact(width);
+            }
+            let owner = text.as_ptr();
+            let data = if mode == 0 {
+                Value::String(text)
+            } else if mode == 1 {
+                Value::Object(serde_json::Map::from_iter([
+                    ("z".into(), json!({"control": [-0.0, true]})),
+                    ("text".into(), Value::String(text)),
+                    ("a".into(), Value::Null),
+                ]))
+            } else {
+                json!({"z": [text], "a": true})
+            };
+            let part = CanonicalPart::new(
+                PartProvenance::Model,
+                PartScope::Conversation,
+                ContentPart::Opaque {
+                    format: format.into(),
+                    data,
+                },
+            );
+            let request = ModelInputEstimateRequest {
+                model: ModelRef::new("fixture", "selected"),
+                parts: vec![part],
+            };
+            let expected = serde_json::to_vec(&request).unwrap();
+            let wire = encode_input_estimate(request).unwrap();
+            assert_eq!(serde_json::to_vec(&wire).unwrap(), expected);
+            let data = &wire["parts"][0]["payload"]["Opaque"]["data"];
+            if mode < 2 {
+                let value = if mode == 0 { data } else { &data["text"] };
+                assert_eq!(value.as_str().unwrap().as_ptr() == owner, expect_move);
+            }
+        }
+    }
 
     #[test]
     fn model_request_moves_tight_instruction_packs_without_changing_the_wire() {

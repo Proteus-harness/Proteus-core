@@ -29,6 +29,7 @@ use crate::contracts::{
 
 mod history_match;
 mod paged_resume;
+mod record_page;
 use crate::model_standard::CanonicalMessage;
 use history_match::Candidate;
 
@@ -337,6 +338,14 @@ impl SessionStorage for ProcessSessionStorage {
                 .invoke_blocking(method, &request)
                 .map_err(|error| storage_failure(error, &request))?;
             decode_commit_response(client, commit, value, None)?
+        } else if matches!(
+            request,
+            SessionStorageRequest::ReadRecords { .. }
+                | SessionStorageRequest::ReadDisplayRecords { .. }
+        ) {
+            client
+                .invoke_blocking_with(method, &request, record_page::decode)
+                .map_err(|error| storage_failure(error, &request))?
         } else {
             client
                 .invoke_blocking(method, &request)

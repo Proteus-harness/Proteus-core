@@ -60,7 +60,7 @@ fn text_batches_keep_first_dates_hidden_parts_and_exact_page_wire() {
     next.timestamp_ms = -10;
     let records = [first, next];
     let (mut staged, _) = DisplayRecords::stage_for_test(&records);
-    let actual = collect_text_appends(7, &mut |_, _| {}, |visit| {
+    let actual = collect_text_appends(7, 2, &mut |_, _| {}, |visit| {
         staged.scan(|r| visit(StagedRenderRecord::Journal(r)))
     })
     .unwrap()
@@ -84,10 +84,56 @@ fn text_batches_keep_first_dates_hidden_parts_and_exact_page_wire() {
 }
 
 #[test]
+fn grouped_append_dates_preserve_first_write_even_if_the_record_sequence_reverses() {
+    let mut hidden = text("earlier hidden");
+    hidden.parts[0].scope = crate::model_standard::PartScope::Trace;
+    let mut at_lower_seq = text("visible from lower sequence");
+    at_lower_seq.id = hidden.id;
+    let mut at_higher_seq = text("visible from higher sequence");
+    at_higher_seq.id = hidden.id;
+    let mut first = history(HistoryMutationKind::Append, vec![hidden]);
+    first.session_seq = 10;
+    first.timestamp_ms = 300;
+    let mut second = history(HistoryMutationKind::Append, vec![at_lower_seq]);
+    second.session_seq = 9;
+    second.timestamp_ms = 200;
+    let mut tail = vec![at_higher_seq];
+    for _ in 3..4_096 {
+        tail.push(text("  "));
+    }
+    let mut third = history(HistoryMutationKind::Append, tail);
+    third.session_seq = 11;
+    third.timestamp_ms = 100;
+    let records = [first, second, third];
+
+    let render = |batches| {
+        let (mut staged, _) = DisplayRecords::stage_for_test(&records);
+        collect_text_appends(4_096, batches, &mut |_, _| {}, |visit| {
+            staged.scan(|record| visit(StagedRenderRecord::Journal(record)))
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let grouped = render(3);
+    let ungrouped = render(65);
+    assert_eq!(
+        grouped
+            .iter()
+            .map(|row| row.timestamp_ms)
+            .collect::<Vec<_>>(),
+        [200, 300]
+    );
+    assert_eq!(
+        serde_json::to_vec(&grouped).unwrap(),
+        serde_json::to_vec(&ungrouped).unwrap()
+    );
+}
+
+#[test]
 fn text_batches_reject_different_counts_mixed_tails_and_scan_errors() {
     let first = history(HistoryMutationKind::Append, vec![text("first")]);
     for count in [0, 2] {
-        let result = collect_text_appends(count, &mut |_, _| {}, |visit| {
+        let result = collect_text_appends(count, 2, &mut |_, _| {}, |visit| {
             visit(StagedRenderRecord::Journal(first.clone()))
         })
         .unwrap();
@@ -108,14 +154,14 @@ fn text_batches_reject_different_counts_mixed_tails_and_scan_errors() {
             )],
         ),
     ] {
-        let result = collect_text_appends(2, &mut |_, _| {}, |visit| {
+        let result = collect_text_appends(2, 2, &mut |_, _| {}, |visit| {
             visit(StagedRenderRecord::Journal(first.clone()))?;
             visit(StagedRenderRecord::Journal(tail))
         })
         .unwrap();
         assert!(result.is_none());
     }
-    let error = collect_text_appends(1, &mut |_, _| {}, |visit| {
+    let error = collect_text_appends(1, 2, &mut |_, _| {}, |visit| {
         visit(StagedRenderRecord::Journal(first))?;
         anyhow::bail!("invalid tail")
     });
@@ -346,4 +392,60 @@ fn staged_mixed_append_still_matches_full_order_and_dates() {
         ["reasoning", "assistant", "user"]
     );
     assert!(actual.iter().all(|row| row.timestamp_ms == Some(42)));
+}
+
+#[test]
+fn single_text_append_keeps_shared_dates_and_validates_the_suffix() {
+    let mut hidden = text("not displayed");
+    hidden.parts[0].scope = crate::model_standard::PartScope::Trace;
+    let mut visible = text("first visible occurrence 🦀");
+    visible.id = hidden.id;
+    let mut also_visible = text("same message ID, different part");
+    also_visible.id = hidden.id;
+    let empty = history(HistoryMutationKind::Append, Vec::new());
+    let mut messages = vec![hidden, visible, also_visible];
+    messages.extend((3..4_096).map(|_| text("tail")));
+    let mut single = history(HistoryMutationKind::Append, messages);
+    single.session_seq = 2;
+    single.timestamp_ms = -73;
+    let mut last = empty.clone();
+    last.session_seq = 3;
+    last.timestamp_ms = 95;
+    let records = [empty, single, last];
+    let mut shares = Vec::new();
+    let mut visited = 0;
+    let actual = collect_text_appends(
+        4_096,
+        records.len(),
+        &mut |index, row| shares.push((index, row.timestamp_ms)),
+        |visit| {
+            for record in &records {
+                visited += 1;
+                visit(StagedRenderRecord::Journal(record.clone()))?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(visited, records.len());
+    assert_eq!(actual.len(), 4_095);
+    assert_eq!(actual[0].text.as_str(), "first visible occurrence 🦀");
+    assert_eq!(actual[1].text.as_str(), "same message ID, different part");
+    assert_eq!(
+        shares,
+        (0..actual.len()).map(|i| (i, -73)).collect::<Vec<_>>(),
+    );
+    assert!(actual.iter().all(|row| row.timestamp_ms == -73));
+
+    // A valid nonempty record beyond the purported budget never yields a page.
+    let extra = history(HistoryMutationKind::Append, vec![text("unexpected")]);
+    let invalid = collect_text_appends(4_096, records.len(), &mut |_, _| {}, |visit| {
+        for record in &records {
+            visit(StagedRenderRecord::Journal(record.clone()))?;
+        }
+        visit(StagedRenderRecord::Journal(extra))
+    })
+    .unwrap();
+    assert!(invalid.is_none());
 }
