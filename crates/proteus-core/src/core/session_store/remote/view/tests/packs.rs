@@ -274,3 +274,34 @@ fn warm_large_leaf_preserves_the_committed_cache_object() {
         rows
     );
 }
+
+#[test]
+fn isolated_historical_leaves_keep_profitable_frames_and_reuse_plain_entries() {
+    let (backend, store) = Backend::store();
+    let source = RemoteCacheSource::read(&store).unwrap();
+    // Each historical leaf fits on its own, but two exceed a pack's budget.
+    let rows: Vec<_> = (0..150)
+        .map(|i| format!("{i}:{}", "π".repeat(2200)))
+        .collect();
+    let section = cache::write_transcript(&store, &source, &rows).unwrap();
+    let pages = &section.pages;
+    assert_eq!(pages.len(), 3);
+    {
+        let mut state = backend.0.lock().unwrap();
+        for (i, page) in pages.iter().enumerate() {
+            let value = json!(&rows[50 * i..50 * (i + 1)]);
+            assert_eq!(page.hash, digest(&value));
+            let saved = &state.cache[&key(&page.hash)];
+            assert_eq!(saved.get("display_leaf_deflate_v1").is_some(), i < 2);
+        }
+        // A previous version may have written plain bytes to the same key.
+        state.cache.insert(key(&pages[0].hash), json!(&rows[..50]));
+        state.writes.clear();
+    }
+    let warm = cache::write_transcript(&store, &source, &rows).unwrap();
+    assert!(backend.0.lock().unwrap().writes.is_empty());
+    assert_eq!(
+        cache::read_section::<String>(&store, &warm, 0, 150).unwrap(),
+        rows
+    );
+}

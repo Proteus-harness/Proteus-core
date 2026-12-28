@@ -13,7 +13,7 @@ use proteus_contracts::{
 use super::{
     RemoteSessionStore, StorageService, catalog,
     snapshot::{RemoteJournalSnapshot, RemoteValidatedRead},
-    view::{CompactTextRow, DisplayRows, RemoteCacheSource, SessionReadView, StartupTail},
+    view::{CompactTextRow, PendingRows, RemoteCacheSource, SessionReadView, StartupTail},
 };
 
 pub(crate) struct PreparedSession {
@@ -213,7 +213,11 @@ impl PreparedSession {
         ) -> Result<Vec<AppTranscriptMessage>>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         self.into_startup_view(
-            |snapshot, requests, _| render(snapshot, requests).map(DisplayRows::Full),
+            |snapshot, requests, _, _| {
+                render(snapshot, requests)
+                    .map(super::view::DisplayRows::Full)
+                    .map(PendingRows::Memory)
+            },
             |_| unreachable!("strict preparation uses no preview"),
         )
     }
@@ -224,7 +228,8 @@ impl PreparedSession {
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
             &mut dyn FnMut(usize, &mut CompactTextRow),
-        ) -> Result<DisplayRows>,
+            &[super::CanonicalMessage],
+        ) -> Result<PendingRows>,
         render_preview: impl FnOnce(Vec<JournalRecord>) -> Vec<AppTranscriptMessage>,
     ) -> Result<(RemoteSessionStore, SessionReadView, Option<DisplayRestore>)> {
         let (view, cached_source) = match self.history {

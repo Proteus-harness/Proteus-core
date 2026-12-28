@@ -278,11 +278,21 @@ fn a_lagging_display_reads_only_the_verified_gap_and_keeps_both_turns() {
     );
 }
 
+fn full_view(
+    source: &mut RemoteJournalSnapshot,
+    requests: &[ModelRequestUsage],
+    _: &[CanonicalMessage],
+) -> anyhow::Result<PendingRows> {
+    full(source, requests)
+        .map(DisplayRows::Full)
+        .map(PendingRows::Memory)
+}
+
 #[test]
 fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
     let (backend, store) = Backend::store();
     backend.append(75);
-    let first = store.project_read_view(full, append).unwrap();
+    let first = store.project_read_view(full_view, append).unwrap();
     let first_cursor = first.cursor.unwrap();
     let header = cache::header(&store).unwrap();
     let retained = format!("display-data-{}", header.conversation.pages[0].hash);
@@ -290,7 +300,7 @@ fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
     backend.append(1);
     let view = store
         .project_read_view(
-            |_, _| panic!("an independent append must use its suffix"),
+            |_, _, _| panic!("an independent append must use its suffix"),
             append,
         )
         .unwrap();
@@ -317,10 +327,10 @@ fn remote_display_append_reuses_prefix_pages_and_matches_full_projection() {
 fn published_view_rejects_displaced_head_and_rechecks_source_after_page_read() {
     let (backend, store) = Backend::store();
     backend.append(51);
-    store.project_read_view(full, append).unwrap();
+    store.project_read_view(full_view, append).unwrap();
     let old = RemoteCacheSource::read(&store).unwrap();
     backend.append(1);
-    store.project_read_view(full, append).unwrap();
+    store.project_read_view(full_view, append).unwrap();
     let latest_header = cache::header(&store).unwrap();
     backend.0.lock().unwrap().cache_reads.clear();
 
@@ -346,7 +356,7 @@ fn published_view_rejects_displaced_head_and_rechecks_source_after_page_read() {
 fn resume_projects_the_current_source_and_keeps_the_old_named_revision_coherent() {
     let (backend, store) = Backend::store();
     backend.append(75);
-    let old = store.project_read_view(full, append).unwrap();
+    let old = store.project_read_view(full_view, append).unwrap();
     let revision = old.cursor.unwrap().revision;
     backend.append(1);
     assert!(store.fresh_read_model().is_none());
@@ -368,19 +378,19 @@ fn resume_projects_the_current_source_and_keeps_the_old_named_revision_coherent(
 fn missing_requested_page_rebuilds_and_failed_publication_keeps_verified_result() {
     let (backend, store) = Backend::store();
     backend.append(75);
-    store.project_read_view(full, append).unwrap();
+    store.project_read_view(full_view, append).unwrap();
     let header = cache::header(&store).unwrap();
     backend.0.lock().unwrap().cache.remove(&format!(
         "display-data-{}",
         header.transcript.pages.last().unwrap().hash
     ));
     assert!(store.saved_display_page().is_none());
-    let view = store.project_read_view(full, append).unwrap();
+    let view = store.project_read_view(full_view, append).unwrap();
     assert_eq!(view.transcript.len(), 50);
     assert!(store.fresh_read_model().is_some());
     backend.append(1);
     backend.0.lock().unwrap().fail_head = true;
-    let view = store.project_read_view(full, append).unwrap();
+    let view = store.project_read_view(full_view, append).unwrap();
     assert_eq!(view.summary.message_count, 76);
     assert_eq!(view.transcript.len(), 76);
     assert!(view.cursor.is_none());
@@ -465,7 +475,7 @@ fn cache_fingerprints_ignore_independent_worker_object_order() {
     );
     let (backend, store) = Backend::store();
     backend.append(51);
-    store.project_read_view(full, append).unwrap();
+    store.project_read_view(full_view, append).unwrap();
     for value in backend.0.lock().unwrap().cache.values_mut() {
         value.sort_all_objects();
     }
@@ -904,15 +914,23 @@ fn confirmed_http_reopen_and_latest_page_do_not_open_history_snapshots() {
 fn startup_receipt_reuses_only_persisted_named_tail_at_that_exact_source() {
     let (backend, store) = Backend::store();
     backend.append(51);
-    let before = store.project_read_view(full, append).unwrap();
+    let before = store.project_read_view(full_view, append).unwrap();
     let old_revision = before.cursor.unwrap().revision;
     backend.append(1);
 
     let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
     let (startup, receipt) = store
-        .project_startup_view_with_receipt(read, true, true, None.into(), |snapshot, usage, _| {
-            full(snapshot, usage).map(DisplayRows::Full)
-        })
+        .project_startup_view_with_receipt(
+            read,
+            true,
+            true,
+            None.into(),
+            |snapshot, usage, _, _| {
+                full(snapshot, usage)
+                    .map(DisplayRows::Full)
+                    .map(PendingRows::Memory)
+            },
+        )
         .unwrap();
     let receipt = receipt.expect("small startup persisted synchronously");
     let key = receipt.revision().unwrap();
@@ -1003,9 +1021,17 @@ fn startup_receipt_is_absent_if_publishing_head_failed() {
     backend.0.lock().unwrap().fail_head = true;
     let read = RemoteValidatedRead::open_for_display(store.clone()).unwrap();
     let (_, receipt) = store
-        .project_startup_view_with_receipt(read, true, true, None.into(), |snapshot, usage, _| {
-            full(snapshot, usage).map(DisplayRows::Full)
-        })
+        .project_startup_view_with_receipt(
+            read,
+            true,
+            true,
+            None.into(),
+            |snapshot, usage, _, _| {
+                full(snapshot, usage)
+                    .map(DisplayRows::Full)
+                    .map(PendingRows::Memory)
+            },
+        )
         .unwrap();
     assert!(receipt.is_none());
 }
@@ -1130,4 +1156,93 @@ fn usage_summary_rejects_an_unconfirmed_source_even_at_the_same_revision() {
             .is_err()
     );
     assert_eq!(backend.0.lock().unwrap().handles, handles + 1);
+}
+
+#[test]
+fn deferred_tools_publish_the_same_history_and_keep_results_on_cache_failure() {
+    use crate::{
+        core::{JournalEntry, session_read_cache::TranscriptWindow},
+        domain::{ToolCall, ToolResult},
+        model_standard::{ContentPart, MessageRole},
+    };
+    use serde_json::json;
+    let (backend, store) = Backend::store();
+    for n in 0..10 {
+        backend.append(0);
+        let mut state = backend.0.lock().unwrap();
+        let JournalEntry::HistoryMutated(change) = &mut state.records.last_mut().unwrap().entry
+        else {
+            unreachable!()
+        };
+        let id = format!("old-{n}");
+        change.messages.push(CanonicalMessage::new(
+            MessageRole::Assistant,
+            vec![ContentPart::ToolCall {
+                call: ToolCall::new(id.clone(), "test", json!({"input": n})),
+            }],
+        ));
+        let mut text = "x".repeat(1_510_000);
+        if n < 2 {
+            text.replace_range(..131072, &"\0".repeat(131072));
+        }
+        let mut msg = CanonicalMessage::new(
+            MessageRole::Tool,
+            vec![ContentPart::ToolResult {
+                result: ToolResult::ok(id.clone(), text).with_metadata(json!({"n":n})),
+            }],
+        );
+        msg.tool_call_id = Some(id);
+        change.messages.push(msg);
+    }
+    backend.append(55);
+    let render = |snapshot: &mut RemoteJournalSnapshot,
+                  requests: &[ModelRequestUsage],
+                  history: &[CanonicalMessage]| {
+        let result = crate::app_server::journal_transcript_for_view(snapshot, requests, history)?;
+        let PendingRows::Staged(stage) = &result else {
+            panic!("expected staged large tools")
+        };
+        // JSON escaping makes the first two results exceed the 4 MiB live
+        // window despite their raw content fitting together.
+        let page = stage
+            .page(TranscriptWindow::new(Some(2), 2).unwrap().bounded(), "test")
+            .unwrap();
+        assert_eq!(page.start, 1);
+        assert_eq!(
+            page.messages[0]
+                .tool
+                .as_ref()
+                .unwrap()
+                .result
+                .as_deref()
+                .unwrap()
+                .len(),
+            1_510_000
+        );
+        Ok(result)
+    };
+    let expected = SessionReadModel::from_validated(
+        &store,
+        RemoteValidatedRead::open(store.clone()).unwrap(),
+        crate::app_server::journal_transcript_from_source,
+    )
+    .unwrap();
+    let view = store.project_read_view(render, append).unwrap();
+    assert_eq!(view.cursor.unwrap().before, expected.transcript.len() - 50);
+    let actual = store.fresh_read_transcript().unwrap();
+    let same_rows = |actual: &[AppTranscriptMessage]| {
+        assert_eq!(actual.len(), expected.transcript.len());
+        for (a, b) in actual.iter().zip(&expected.transcript) {
+            assert!(serde_json::to_vec(a).unwrap() == serde_json::to_vec(b).unwrap());
+        }
+    };
+    same_rows(&actual);
+    {
+        let mut state = backend.0.lock().unwrap();
+        state.cache.clear();
+        state.fail_head = true;
+    }
+    let view = store.project_read_view(render, append).unwrap();
+    assert!(view.cursor.is_none());
+    same_rows(&view.transcript);
 }

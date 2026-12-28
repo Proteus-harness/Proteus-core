@@ -27,6 +27,7 @@ pub(crate) use committed::{CommittedDisplay, SealedDisplayCapture};
 mod prefix;
 mod publishing;
 use proteus_session_semantics::session_preview::TextPreview;
+pub(crate) use publishing::PendingRows;
 pub(super) use publishing::PublishingTranscript;
 mod startup_history;
 mod text_rows;
@@ -172,8 +173,10 @@ impl RemoteSessionStore {
         paged: bool,
         render: impl FnOnce(&mut RemoteJournalSnapshot, &[ModelRequestUsage]) -> Result<Transcript>,
     ) -> Result<SessionReadView> {
-        self.project_startup_view(read, paged, false, |snapshot, requests, _| {
-            render(snapshot, requests).map(DisplayRows::Full)
+        self.project_startup_view(read, paged, false, |snapshot, requests, _, _| {
+            render(snapshot, requests)
+                .map(DisplayRows::Full)
+                .map(PendingRows::Memory)
         })
     }
 
@@ -186,7 +189,8 @@ impl RemoteSessionStore {
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
             &mut dyn FnMut(usize, &mut CompactTextRow),
-        ) -> Result<DisplayRows>,
+            &[CanonicalMessage],
+        ) -> Result<PendingRows>,
     ) -> Result<SessionReadView> {
         self.project_startup_view_with_receipt(read, paged, defer_publication, None.into(), render)
             .map(|(view, _)| view)
@@ -202,7 +206,8 @@ impl RemoteSessionStore {
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
             &mut dyn FnMut(usize, &mut CompactTextRow),
-        ) -> Result<DisplayRows>,
+            &[CanonicalMessage],
+        ) -> Result<PendingRows>,
     ) -> Result<(SessionReadView, Option<RemoteCacheSource>)> {
         #[cfg(feature = "memory-diagnostics")]
         let trace = crate::memory_diagnostics::Scope::new("startup.display.cold");
@@ -219,13 +224,20 @@ impl RemoteSessionStore {
                 && state.usage.requests.is_empty())
             .then(|| history.fingerprints())
             .transpose()?;
-            let transcript = render(&mut snapshot, &state.usage.requests, &mut |index, row| {
-                if let StartupHistory::Plain { rows, .. } = &mut history
-                    && let Some(donor) = rows.get_mut(index)
-                {
-                    donor.share_matching_text(row);
-                }
-            })?;
+            let (plain, candidates) = match &mut history {
+                StartupHistory::Plain { rows, .. } => (rows.as_mut_slice(), &[][..]),
+                StartupHistory::Full(rows) => (&mut [][..], rows.as_slice()),
+            };
+            let transcript = render(
+                &mut snapshot,
+                &state.usage.requests,
+                &mut |index, row| {
+                    if let Some(donor) = plain.get_mut(index) {
+                        donor.share_matching_text(row);
+                    }
+                },
+                if paged { candidates } else { &[] },
+            )?;
             #[cfg(feature = "memory-diagnostics")]
             trace.sample("startup.display.transcript_rendered", &[]);
             let mut prefix = snapshot.scan_display_prefix()?;
@@ -346,7 +358,7 @@ impl RemoteSessionStore {
                 SessionReadView {
                     summary,
                     revision,
-                    transcript: transcript.into_full(),
+                    transcript: transcript.into_full()?,
                     cursor: None,
                     archived_rows: 0,
                 },

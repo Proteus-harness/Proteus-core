@@ -153,7 +153,7 @@ fn resume_preview_reuses_only_matching_v3_rows_without_promoting_their_revision(
         let prepared = PreparedSession::from_store_for_http(store).unwrap();
         let (store, view, restore) = prepared
             .into_startup_view(
-                |_, _, _| panic!("startup must not wait for a journal replay"),
+                |_, _, _, _| panic!("startup must not wait for a journal replay"),
                 |tail| {
                     assert!(tail.is_empty());
                     vec![]

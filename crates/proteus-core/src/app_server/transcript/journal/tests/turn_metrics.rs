@@ -154,9 +154,11 @@ impl JournalFixture {
                     ..Default::default()
                 },
                 &usage.requests,
+                &[],
             )
             .unwrap()
-            .into_full();
+            .into_full()
+            .unwrap();
             assert_eq!(
                 serde_json::to_value(&causal).unwrap(),
                 serde_json::to_value(&rows).unwrap()

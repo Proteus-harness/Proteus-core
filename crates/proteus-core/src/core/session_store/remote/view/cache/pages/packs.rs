@@ -225,6 +225,19 @@ pub(super) struct PendingPack {
     smallest: usize,
 }
 
+fn singleton_body(value: Value, bytes: usize, frame: Option<String>) -> Value {
+    if let Some(data) = frame
+        && data.len() <= bytes / 2
+    {
+        Value::Object(Map::from_iter([(
+            "display_leaf_deflate_v1".into(),
+            Value::String(data),
+        )]))
+    } else {
+        value
+    }
+}
+
 impl PendingPack {
     pub(super) fn push(
         &mut self,
@@ -255,16 +268,8 @@ impl PendingPack {
             if read_content_value(store, digest).is_some() {
                 return Some(());
             }
-            let value = if let Some(data) = scratch.encode(&value, bytes).ok()?
-                && data.len() <= bytes / 2
-            {
-                Value::Object(Map::from_iter([(
-                    "display_leaf_deflate_v1".into(),
-                    Value::String(data),
-                )]))
-            } else {
-                value
-            };
+            let frame = scratch.encode(&value, bytes).ok()?;
+            let value = singleton_body(value, bytes, frame);
             return write_value(store, source, &format!("display-data-{digest}"), value);
         }
         let Some(frame) = scratch.encode(&value, bytes).ok()? else {
@@ -305,16 +310,24 @@ impl PendingPack {
         source: &RemoteCacheSource,
         section: &mut Section,
     ) -> Option<()> {
-        let frames = std::mem::take(&mut self.frames);
+        let mut frames = std::mem::take(&mut self.frames);
         let count = frames.len();
         match count {
             0 => Some(()),
-            1 => write_content_value(
-                store,
-                source,
-                &section.pages[self.first].hash,
-                self.first_body.take()?,
-            ),
+            1 => {
+                let page = &section.pages[self.first];
+                let body = self.first_body.take()?;
+                // A historical page over half the pack budget often ends up
+                // alone. Keep its already encoded frame when profitable instead
+                // of sending the same large raw leaf again on each cache hit.
+                let frame = frames.pop().filter(|_| page.bytes > MAX_BYTES / 2);
+                write_content_value(
+                    store,
+                    source,
+                    &page.hash,
+                    singleton_body(body, page.bytes, frame),
+                )
+            }
             _ => {
                 let leaves = Value::Array(frames.into_iter().map(Value::String).collect());
                 let value = Value::Object(Map::from_iter([("deflate_v1".into(), leaves)]));

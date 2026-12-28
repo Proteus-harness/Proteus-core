@@ -289,6 +289,52 @@ pub(super) struct Record {
     format: Format,
 }
 
+/// Reusable reference to a single immutable result body. Does not keep a
+/// decoded copy alive or expose file handles, offsets or a wire identifier.
+pub struct StoredToolOutput(Arc<Record>);
+
+impl StoredToolOutput {
+    /// Recheck both the binding and the page integrity before returning text.
+    pub fn read(&self, call_id: &str) -> io::Result<String> {
+        if self.0.bindings()[0].result.as_deref() == Some(call_id)
+            && let Some(part) = self.0.read()?.pop()
+            && let ContentPart::ToolResult { result } = part.payload
+            && result.call_id == call_id
+        {
+            return Ok(result.output);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "mismatched stored tool result",
+        ))
+    }
+}
+
+impl MessageParts {
+    /// Share a page only when its output matches an independently observed
+    /// string. A successful match says nothing about status or metadata.
+    pub fn stored_tool_output(&self, call_id: &str, output: &str) -> Option<StoredToolOutput> {
+        let record = self.record()?;
+        let [binding] = record.bindings() else {
+            return None;
+        };
+        if binding.result.as_deref() != Some(call_id) {
+            return None;
+        }
+        let page = StoredToolOutput(Arc::clone(record));
+        let matches = match record.format {
+            // The recorded digest covers exactly the UTF-8 output in this
+            // format. Structured rows need an actual decoded comparison.
+            Format::Utf8(..) => {
+                record.len == output.len()
+                    && digest(&SHA256, output.as_bytes()).as_ref() == record.checksum
+            }
+            _ => page.read(call_id).ok()? == output,
+        };
+        matches.then_some(page)
+    }
+}
+
 impl Record {
     pub(super) fn bindings(&self) -> &[Binding] {
         match &self.bindings {

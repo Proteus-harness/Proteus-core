@@ -12,7 +12,7 @@ use crate::{
     contracts::OperationOwner,
     core::{
         CompactTextRow, DisplayRows, JournalEntry, JournalReadSnapshot, JournalRecord,
-        ModelResponseOutcome, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
+        ModelResponseOutcome, PendingRows, StagedRenderRecord, StagedTextRow, ToolCallRecordPhase,
     },
     domain::{MessageId, ModelRequestUsage, SubagentSessionBinding, TurnId},
     model_standard::{CanonicalMessage, ContentPart},
@@ -31,22 +31,32 @@ pub(crate) fn journal_transcript_from_source(
     source: &mut JournalReadSnapshot,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    render_source(source, None, requests).map(DisplayRows::into_full)
+    render_source(source, None, requests, &[])?.into_full()
+}
+
+pub(crate) fn journal_transcript_for_view(
+    source: &mut JournalReadSnapshot,
+    requests: &[ModelRequestUsage],
+    history: &[CanonicalMessage],
+) -> Result<PendingRows> {
+    render_source(source, None, requests, history)
 }
 
 pub(crate) fn journal_transcript_for_startup(
     source: &mut JournalReadSnapshot,
     requests: &[ModelRequestUsage],
     share: &mut dyn FnMut(usize, &mut CompactTextRow),
-) -> Result<DisplayRows> {
-    render_source(source, Some(share), requests)
+    history: &[CanonicalMessage],
+) -> Result<PendingRows> {
+    render_source(source, Some(share), requests, history)
 }
 
 fn render_source(
     source: &mut JournalReadSnapshot,
     share: Option<&mut dyn FnMut(usize, &mut CompactTextRow)>,
     requests: &[ModelRequestUsage],
-) -> Result<DisplayRows> {
+    history: &[CanonicalMessage],
+) -> Result<PendingRows> {
     if let Some((root_threads, single_record)) = source.take_staged_causal_roots() {
         let allow_compact = share.is_some();
         if let Some(share) = share
@@ -56,7 +66,7 @@ fn render_source(
                 source.scan_display_capturing_prefix(visit)
             })?
         {
-            return Ok(DisplayRows::Text(rows));
+            return Ok(PendingRows::Memory(DisplayRows::Text(rows)));
         }
         return render_causal(
             &mut |visit| {
@@ -75,6 +85,7 @@ fn render_source(
                 ..Default::default()
             },
             requests,
+            history,
         );
     }
     transcript_from_passes(
@@ -86,8 +97,8 @@ fn render_source(
         None,
         requests,
         true, // render_source receives a validated, immutable journal prefix.
+        history,
     )
-    .map(DisplayRows::Full)
 }
 
 pub(super) fn transcript_from_scan(
@@ -95,7 +106,7 @@ pub(super) fn transcript_from_scan(
     live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
 ) -> Result<Vec<AppTranscriptMessage>> {
-    transcript_from_passes(|_, visit| scan(visit), live_turn_id, requests, false)
+    transcript_from_passes(|_, visit| scan(visit), live_turn_id, requests, false, &[])?.into_full()
 }
 
 enum ScanPass {
@@ -109,7 +120,8 @@ fn transcript_from_passes(
     live_turn_id: Option<TurnId>,
     requests: &[ModelRequestUsage],
     validated_prefix: bool,
-) -> Result<Vec<AppTranscriptMessage>> {
+    history: &[CanonicalMessage],
+) -> Result<PendingRows> {
     let mut start = 0;
     let mut causal_history = true;
     let mut visibility = TranscriptVisibility::default();
@@ -214,7 +226,10 @@ fn transcript_from_passes(
     if causal_history && start == 0 {
         let mut replay = TranscriptReplay {
             metrics: super::metrics::TurnUsage::new(requests),
-            state: TranscriptProjectionState::default(),
+            state: TranscriptProjectionState {
+                transcript: super::TranscriptRows::for_projection(history),
+                ..Default::default()
+            },
             visibility,
             final_results,
             subagent_bindings,
@@ -224,7 +239,7 @@ fn transcript_from_passes(
             replay.render_final_record(&mut record, live_turn_id);
             Ok(())
         })?;
-        return Ok(replay.finish());
+        return replay.finish_projection();
     }
 
     // Workflow lifecycle calls, including those before the frontier, can make
@@ -332,6 +347,7 @@ fn transcript_from_passes(
     let mut replay = TranscriptReplay {
         metrics: super::metrics::TurnUsage::new(requests),
         state: TranscriptProjectionState {
+            transcript: super::TranscriptRows::for_projection(history),
             timestamps,
             ..Default::default()
         },
@@ -367,7 +383,7 @@ fn transcript_from_passes(
         Ok(())
     })?;
     drop(inline_visibility);
-    Ok(replay.finish())
+    replay.finish_projection()
 }
 
 fn requires_forward_dates(message: &CanonicalMessage) -> bool {
@@ -437,10 +453,12 @@ pub(super) fn render_causal(
     allow_compact: bool,
     visibility: TranscriptVisibility,
     requests: &[ModelRequestUsage],
-) -> Result<DisplayRows> {
+    history: &[CanonicalMessage],
+) -> Result<PendingRows> {
     let mut replay = TranscriptReplay {
         metrics: super::metrics::TurnUsage::new(requests),
         state: TranscriptProjectionState {
+            transcript: super::TranscriptRows::for_projection(history),
             timestamps: TranscriptTimestamps::staged(single_record),
             ..Default::default()
         },
@@ -543,10 +561,17 @@ pub(super) fn render_causal(
     })?;
     // A compact row owner is eligible only on a certified one-record scan;
     // an extra or truncated staged record failed before reaching here.
-    Ok(match compact {
-        Some(rows) => rows,
-        None => DisplayRows::Full(replay.finish()),
-    })
+    match compact {
+        Some(rows) => Ok(PendingRows::Memory(rows)),
+        None => replay.finish_projection(),
+    }
+}
+
+impl TranscriptReplay<'_> {
+    fn finish_projection(mut self) -> Result<PendingRows> {
+        let pages = self.state.transcript.take_result_pages();
+        PendingRows::stage_tools(self.finish(), pages)
+    }
 }
 
 fn text_append_len(record: &JournalRecord) -> Option<usize> {
@@ -855,7 +880,10 @@ mod tests {
             None,
             &[],
             true,
+            &[],
         )
+        .unwrap()
+        .into_full()
         .unwrap();
         assert_eq!(passes, 4, "forward dates require the separate pass");
         let hosted = rows

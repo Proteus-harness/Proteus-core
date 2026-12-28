@@ -20,9 +20,15 @@ use std::{
     sync::Mutex,
 };
 
+pub(super) type ResultPages =
+    std::collections::HashMap<usize, (crate::model_standard::StoredToolOutput, usize)>;
+
 const READ_WINDOW_BYTES: usize = 64 * 1024;
 
-pub(in super::super) struct Staged {
+pub(crate) struct Staged {
+    // The shell file stores null for these results. Keep the verified output
+    // and its extra serialized length together for reads and window sizing.
+    results: ResultPages,
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
@@ -356,6 +362,15 @@ impl Staged {
     }
 
     pub(super) fn write(rows: &DisplayRows) -> Option<Self> {
+        Self::write_shells(rows, &mut ResultPages::new())
+    }
+
+    pub(super) fn write_shells(rows: &DisplayRows, results: &mut ResultPages) -> Option<Self> {
+        // Keep the pre-existing logical limit even when a second physical
+        // copy of some bodies is unnecessary. Do not consume them on failure.
+        let limit = results
+            .values()
+            .try_fold(MAX_STAGE_BYTES, |left, (_, extra)| left.checked_sub(*extra))?;
         #[cfg(target_os = "linux")]
         let file = if std::env::var_os("TMPDIR").is_none() {
             tempfile::tempfile_in("/var/tmp").or_else(|_| tempfile::tempfile())
@@ -371,7 +386,7 @@ impl Staged {
         let mut start = 0usize;
         let mut bytes = Vec::new();
         for (index, row) in rows.rows().enumerate() {
-            let remaining = MAX_STAGE_BYTES.checked_sub(start)?;
+            let remaining = limit.checked_sub(start)?;
             let (len, checksum) = if large_text(&row) {
                 write_large_row(&mut file, &row, remaining)?
             } else {
@@ -406,6 +421,7 @@ impl Staged {
             users,
             tools,
             compact_text: matches!(rows, DisplayRows::Text(_)),
+            results: std::mem::take(results),
         })
     }
 
@@ -446,7 +462,24 @@ impl Staged {
         }
         let data = &mut data[..bytes];
         self.read_at(start, data)?;
-        decode_row(data, &expected)
+        self.decode_row(index, data, &expected)
+    }
+
+    fn decode_row(
+        &self,
+        index: usize,
+        data: &[u8],
+        expected: &Digest,
+    ) -> Option<AppTranscriptMessage> {
+        if digest(&SHA256, data).as_ref() != expected.as_ref() {
+            return None;
+        }
+        let mut row: AppTranscriptMessage = serde_json::from_slice(data).ok()?;
+        if let Some((page, _)) = self.results.get(&index) {
+            let tool = row.tool.as_mut()?;
+            tool.result = Some(page.read(&tool.call_id).ok()?);
+        }
+        Some(row)
     }
 
     fn read_at(&self, start: usize, data: &mut [u8]) -> Option<()> {
@@ -517,7 +550,7 @@ impl Staged {
             if rows_in_window.contains(&index) {
                 let (offset, bytes, expected) = self.offsets.get(index)?;
                 let start = offset - buffered_from;
-                decode_row(scratch.get(start..start + bytes)?, expected)
+                self.decode_row(index, scratch.get(start..start + bytes)?, expected)
             } else {
                 self.read_with_scratch(index, &mut scratch)
             }
@@ -539,12 +572,18 @@ impl Staged {
         Some(())
     }
 
-    pub(super) fn page(&self, window: TranscriptWindow, revision: &str) -> CachedTranscriptPage {
+    pub(in super::super) fn page(
+        &self,
+        window: TranscriptWindow,
+        revision: &str,
+    ) -> CachedTranscriptPage {
         let mut range = window.range(self.len())?;
         if window.has_byte_limit() {
             let mut budget = 4 * 1024 * 1024usize;
             for index in range.clone().rev() {
-                let Some(left) = budget.checked_sub(self.offsets[index].1) else {
+                let extra = self.results.get(&index).map_or(0, |(_, bytes)| *bytes);
+                let Some(left) = budget.checked_sub(self.offsets[index].1.saturating_add(extra))
+                else {
                     range.start = (index + 1).min(range.end - 1);
                     break;
                 };
@@ -561,13 +600,6 @@ impl Staged {
             base: None,
         })
     }
-}
-
-fn decode_row(data: &[u8], expected: &Digest) -> Option<AppTranscriptMessage> {
-    if digest(&SHA256, data).as_ref() != expected.as_ref() {
-        return None;
-    }
-    serde_json::from_slice(data).ok()
 }
 
 #[cfg(all(test, unix))]
@@ -677,6 +709,7 @@ mod tests {
             .collect();
         cursor.seek(SeekFrom::Start(7)).unwrap();
         let archive = Staged {
+            results: ResultPages::new(),
             file,
             offsets,
             users: Vec::new(),

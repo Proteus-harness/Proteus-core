@@ -9,7 +9,8 @@ impl RemoteSessionStore {
         mut full_renderer: impl FnMut(
             &mut RemoteJournalSnapshot,
             &[ModelRequestUsage],
-        ) -> Result<Transcript>,
+            &[CanonicalMessage],
+        ) -> Result<PendingRows>,
         mut append_renderer: impl FnMut(
             &mut RemoteJournalSnapshot,
             &RemoteJournalCursor,
@@ -19,7 +20,9 @@ impl RemoteSessionStore {
         ) -> Result<Option<SessionTranscriptAppend>>,
     ) -> Result<SessionReadView> {
         if let Some(read) = RemoteValidatedRead::open_projected_display(self)? {
-            return self.project_validated_view(read, cfg!(unix), full_renderer);
+            return self.project_validated_view(read, cfg!(unix), |snapshot, requests| {
+                full_renderer(snapshot, requests, &[])?.into_full()
+            });
         }
 
         // Older workers and oversized projections need the canonical reader.
@@ -103,12 +106,25 @@ impl RemoteSessionStore {
         }
         #[cfg(feature = "memory-diagnostics")]
         crate::memory_diagnostics::point("read_view.incremental.full_fallback", &[]);
-        let transcript = full_renderer(&mut snapshot, &state.usage.requests)?;
-        let model = SessionReadModel::from_rows(self, &mut snapshot, state, transcript)?;
-        let (fallback, saved) = cache::save_owned_view(self, &source, model, Some(&cursor));
+        let transcript = full_renderer(
+            &mut snapshot,
+            &state.usage.requests,
+            &state.conversation.messages,
+        )?;
+        let prefix = display_prefix(&mut snapshot, &state.conversation.messages, Vec::new())?;
+        let summary = cache::summary(self, &state.conversation.messages)?;
+        let revision = state.conversation.revision.history_revision;
+        let saved =
+            cache::save_replay(self, &source, &summary, state, &transcript, prefix, &cursor);
         if saved && let Some(view) = cache::load_published_view(self, &source) {
             return Ok(view);
         }
-        Ok(fallback)
+        Ok(SessionReadView {
+            summary,
+            revision,
+            transcript: transcript.into_full()?,
+            cursor: None,
+            archived_rows: 0,
+        })
     }
 }

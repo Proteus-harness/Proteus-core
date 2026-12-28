@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use super::{AppTranscriptMessage, AppTranscriptTool};
 
+mod cold;
+
 // Most plain transcripts need no answer-position lookup. Keep only the first
 // eligible row until a reasoning part actually asks where its answer landed.
 #[derive(Default)]
@@ -33,6 +35,7 @@ pub(super) struct TranscriptRows {
     message_index: MessageIndex,
     // Only nonzero when the whole staged append is certified text-only.
     text_append_ceiling: usize,
+    cold: Option<Box<cold::ColdResults>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,6 +171,9 @@ impl TranscriptRows {
         self.message_index = MessageIndex::Empty;
         self.latest_hosted_search = [None; 2];
         self.text_append_ceiling = 0;
+        if let Some(cold) = &mut self.cold {
+            cold.clear();
+        }
     }
 
     #[cold]

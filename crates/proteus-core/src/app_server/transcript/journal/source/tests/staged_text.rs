@@ -186,9 +186,11 @@ fn staged_text_witnesses_preserve_early_rows_and_hidden_root_live_commits() {
             ..Default::default()
         },
         &[],
+        &[],
     )
     .unwrap()
-    .into_full();
+    .into_full()
+    .unwrap();
     let expected = from_records(&items, Some(live)).unwrap();
     assert_eq!(
         serde_json::to_value(&actual).unwrap(),
@@ -329,9 +331,11 @@ fn staged_mixed_append_still_matches_full_order_and_dates() {
             ..Default::default()
         },
         &[],
+        &[],
     )
     .unwrap()
-    .into_full();
+    .into_full()
+    .unwrap();
     let expected = from_records(&items, None).unwrap();
     assert_eq!(
         serde_json::to_vec(&actual).unwrap(),

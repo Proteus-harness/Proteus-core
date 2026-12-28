@@ -22,30 +22,34 @@ pub(super) struct Reservation {
 }
 
 pub(super) fn admit(
-    rows: &DisplayRows,
+    rows: &PendingRows,
     source: &RemoteCacheSource,
 ) -> Option<(Handle, Reservation)> {
     let runtime = Handle::try_current().ok()?;
     // A few hundred command results can cost more to publish than thousands
     // of short messages. Defer these only when disk staging actually succeeded.
     let many = rows.len() >= 4_096;
-    let large = Staged::exceeds_budget(rows);
+    let large = rows.exceeds_budget();
     if !many && !large {
         return None;
     }
     let reservation = reserve(rows, source, large)?;
-    (many || reservation.staged.is_some()).then_some((runtime, reservation))
+    (many || matches!(rows, PendingRows::Staged(_)) || reservation.staged.is_some())
+        .then_some((runtime, reservation))
 }
 
-pub(super) fn pin(rows: &DisplayRows, source: &RemoteCacheSource) -> Option<Reservation> {
-    reserve(rows, source, Staged::exceeds_budget(rows))
+pub(super) fn pin(rows: &PendingRows, source: &RemoteCacheSource) -> Option<Reservation> {
+    reserve(rows, source, rows.exceeds_budget())
 }
 
-fn reserve(rows: &DisplayRows, source: &RemoteCacheSource, large: bool) -> Option<Reservation> {
+fn reserve(rows: &PendingRows, source: &RemoteCacheSource, large: bool) -> Option<Reservation> {
     Some(Reservation {
         permit: SLOT.try_acquire().ok()?,
         revision: source.revision()?,
-        staged: if large { Staged::write(rows) } else { None },
+        staged: match rows {
+            PendingRows::Memory(rows) if large => Staged::write(rows),
+            _ => None,
+        },
     })
 }
 
@@ -57,12 +61,61 @@ pub(in super::super) struct PublishingTranscript {
     _permit: SemaphorePermit<'static>,
 }
 
-pub(super) enum PendingRows {
+pub(crate) enum PendingRows {
     Memory(DisplayRows),
     Staged(Staged),
 }
 
 impl PendingRows {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Memory(rows) => rows.len(),
+            Self::Staged(stage) => stage.len(),
+        }
+    }
+
+    fn exceeds_budget(&self) -> bool {
+        match self {
+            Self::Memory(rows) => Staged::exceeds_budget(rows),
+            Self::Staged(_) => true,
+        }
+    }
+
+    pub(crate) fn into_full(self) -> anyhow::Result<Vec<super::AppTranscriptMessage>> {
+        match self {
+            Self::Memory(rows) => Ok(rows.into_full()),
+            Self::Staged(stage) => stage
+                .range(0..stage.len())
+                .ok_or_else(|| anyhow::anyhow!("failed to read staged transcript")),
+        }
+    }
+
+    /// Only stage the row shells. Even if the temporary file cannot be
+    /// created, a caller never receives rows missing deferred bodies.
+    pub(crate) fn stage_tools(
+        rows: Vec<super::AppTranscriptMessage>,
+        mut results: staged::ResultPages,
+    ) -> anyhow::Result<Self> {
+        let mut rows = DisplayRows::Full(rows);
+        if results.is_empty() {
+            return Ok(Self::Memory(rows));
+        }
+        if let Some(stage) = Staged::write_shells(&rows, &mut results) {
+            return Ok(Self::Staged(stage));
+        }
+        let DisplayRows::Full(full) = &mut rows else {
+            unreachable!()
+        };
+        for (index, (page, _)) in results {
+            let tool = full
+                .get_mut(index)
+                .and_then(|row| row.tool.as_mut())
+                .ok_or_else(|| anyhow::anyhow!("missing deferred tool card"))?;
+            tool.result = Some(page.read(&tool.call_id)?);
+        }
+        Ok(Self::Memory(rows))
+    }
+
     pub(super) fn for_cache(&self) -> cache::RowsRef<'_> {
         match self {
             Self::Memory(rows) => rows.for_cache(),
@@ -74,7 +127,7 @@ impl PendingRows {
 impl PublishingTranscript {
     pub(super) fn new(
         reservation: Reservation,
-        rows: DisplayRows,
+        rows: PendingRows,
         context_summary: AppContextHistorySummary,
         usage: SessionUsageSnapshot,
     ) -> Self {
@@ -85,7 +138,7 @@ impl PublishingTranscript {
             crate::release_unused_allocator_pages();
             PendingRows::Staged(stage)
         } else {
-            PendingRows::Memory(rows)
+            rows
         };
         Self {
             revision: reservation.revision,

@@ -257,7 +257,7 @@ pub(super) fn project_completed_transcript(
     // completed page. Uncertain dependencies use the full verified projector.
     let result = (|| {
         let view = store.project_read_view(
-            journal_transcript_from_source,
+            super::journal_transcript_for_view,
             journal_transcript_append_from_source,
         )?;
         Ok(CompletedTranscript::from_projection(view, false))

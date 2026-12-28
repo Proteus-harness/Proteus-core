@@ -465,3 +465,46 @@ fn occupied_append_cursor_does_not_delay_verified_page_reads() {
     assert_eq!(serde_json::to_vec(&json).unwrap(), expected[1]);
     assert!(raw.parts.is_cold() && json.parts.is_cold());
 }
+
+#[test]
+fn stored_tool_output_requires_exact_identity_and_bytes_without_pinning() {
+    let pages = HistoryPages::default();
+    let body = "🦀\r\n\0".repeat(1024);
+    let mut handles = Vec::new();
+    for metadata in [serde_json::Value::Null, json!({"cost": 42})] {
+        let row = spill(
+            &pages,
+            CanonicalMessage::new(
+                MessageRole::Tool,
+                vec![ContentPart::ToolResult {
+                    result: ToolResult::ok("source".into(), &body).with_metadata(metadata),
+                }],
+            ),
+        );
+        let parts = row.parts;
+        assert!(parts.stored_tool_output("other", &body).is_none());
+        assert!(
+            parts
+                .stored_tool_output("source", &body.replace('\0', "!"))
+                .is_none()
+        );
+        let handle = parts.stored_tool_output("source", &body).unwrap();
+        assert!(handle.read("other").is_err());
+        assert!(parts.is_cold());
+        handles.push(handle);
+    }
+    for handle in &handles {
+        assert_eq!(handle.read("source").unwrap(), body);
+    }
+    pages
+        .file
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    for handle in handles {
+        assert!(handle.read("source").is_err());
+    }
+}

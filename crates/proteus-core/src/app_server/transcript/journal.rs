@@ -8,7 +8,8 @@ use crate::core::JournalProjection;
 
 mod source;
 pub(crate) use source::{
-    journal_transcript_for_startup, journal_transcript_from_source, journal_transcript_preview,
+    journal_transcript_for_startup, journal_transcript_for_view, journal_transcript_from_source,
+    journal_transcript_preview,
 };
 
 mod append;

@@ -16,7 +16,8 @@ use rows::{HostedSearch, TranscriptRows};
 
 pub(crate) use journal::{
     journal_transcript_append_committed, journal_transcript_append_from_source,
-    journal_transcript_for_startup, journal_transcript_from_source, journal_transcript_preview,
+    journal_transcript_for_startup, journal_transcript_for_view, journal_transcript_from_source,
+    journal_transcript_preview,
 };
 
 pub use proteus_contracts::app_protocol::{
@@ -469,6 +470,7 @@ fn apply_transcript_tool_result(
             tool.terminal = terminal;
             tool.status = status;
             tool.result = Some(result_text);
+            transcript.defer_matching_result(call_id);
             return;
         }
         Err(metadata) => metadata,
@@ -488,6 +490,7 @@ fn apply_transcript_tool_result(
         },
         timestamp_ms,
     ));
+    transcript.defer_matching_result(call_id);
 }
 
 #[cfg(test)]

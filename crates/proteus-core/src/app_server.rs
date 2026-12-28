@@ -66,8 +66,8 @@ use path_utils::paths_equal;
 pub(crate) use transcript::journal_transcript_append_committed;
 pub use transcript::{AppTranscriptMessage, AppTranscriptSubagent, AppTranscriptTool};
 pub(crate) use transcript::{
-    journal_transcript_append_from_source, journal_transcript_from_source,
-    journal_transcript_preview,
+    journal_transcript_append_from_source, journal_transcript_for_view,
+    journal_transcript_from_source, journal_transcript_preview,
 };
 use transcript::{journal_transcript_for_startup, transcript_messages};
 use turn_progress::TurnProgress;

@@ -1025,6 +1025,32 @@ pub(super) fn save_model(
     )
 }
 
+pub(super) fn save_replay(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    summary: &AppSessionSummary,
+    state: StorageResumeState,
+    rows: &PendingRows,
+    prefix: PrefixIdentities,
+    cursor: &RemoteJournalCursor,
+) -> bool {
+    save_model_sections(
+        store,
+        source,
+        ReadMetadata {
+            summary,
+            revision: state.conversation.revision.history_revision,
+            usage: &state.usage,
+        },
+        Some(cursor),
+        CacheConversation::Owned(state.conversation.messages),
+        Cow::Owned(state.conversation.model_context),
+        rows.for_cache(),
+        Some(CachePrefix::Owned(prefix)),
+    )
+    .is_some()
+}
+
 // Only display rows survive a full repair or a failed tail read-back.
 // Consume canonical rows and the prefix as their sections are written.
 pub(super) fn save_owned_view(
