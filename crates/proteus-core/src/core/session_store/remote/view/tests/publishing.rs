@@ -91,6 +91,7 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             heavy
         );
         let pending_turns = reader.saved_transcript_turns(&cursor.revision).unwrap();
+        let start = RemoteCacheSource::read(&live).unwrap().snapshot;
         assert_eq!(pending_turns.user_rows.len(), count);
         if advance {
             backend.append(1);
@@ -166,6 +167,7 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
         resume.send(()).unwrap();
         if advance {
             failed.recv_timeout(Duration::from_secs(15)).unwrap();
+            check_failed_publication(&backend, &live, start, &cursor.revision, count).await;
         } else {
             tokio::time::timeout(Duration::from_secs(15), async {
                 while live.publishing_transcript(Some(&cursor.revision)).is_some() {
@@ -197,4 +199,115 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
             .unwrap();
         assert_eq!(wire(&first.messages), wire(&rows[..2]));
     }
+}
+
+// Exercise the same single-flight permit and rejected write as the scrolling
+// test. Do not reserve another process-wide slot from a parallel test.
+async fn check_failed_publication(
+    backend: &Backend,
+    store: &RemoteSessionStore,
+    start: proteus_contracts::contracts::StorageSnapshot,
+    revision: &str,
+    count: usize,
+) {
+    use crate::core::{JournalEntry, session_store::remote::snapshot::DisplayRecordWriter};
+    use proteus_contracts::contracts::StorageConversation;
+    let pending = store.publishing_transcript(Some(revision)).unwrap();
+    // The callback observes the rejected write just before the publisher can
+    // stage its certificate. Production never waits if the handoff isn't ready.
+    let prefix = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(prefix) = pending.take_prefix() {
+                break prefix;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(pending.take_prefix().is_none());
+    let end = RemoteCacheSource::read(store).unwrap().snapshot;
+    let reads = backend.0.lock().unwrap().record_reads;
+    let capture = || {
+        let state = backend.0.lock().unwrap();
+        let mut records = DisplayRecordWriter::new().unwrap();
+        records.push(state.records.last().unwrap());
+        let messages = state
+            .records
+            .iter()
+            .flat_map(|r| {
+                let JournalEntry::HistoryMutated(change) = &r.entry else {
+                    unreachable!()
+                };
+                change.messages.iter().cloned()
+            })
+            .collect::<Vec<_>>();
+        CommittedDisplay {
+            start: start.clone(),
+            conversation: StorageConversation {
+                messages,
+                revision: end.revision,
+                model_context: vec![],
+            },
+            end: end.clone(),
+            usage: (*pending.usage).clone(),
+            records: records.finish().unwrap(),
+        }
+    };
+    let render = crate::app_server::journal_transcript_append_committed;
+    if matches!(&pending.rows, PendingRows::Memory(_)) {
+        // Replay three failures against the same immutable input. A different
+        // starting cursor or a same-length replacement must not write a leaf.
+        let attempt = |capture, cancelled: &dyn Fn() -> bool| {
+            let copy = PrefixIdentities::decode_cache(
+                prefix.encode_cache().unwrap().into_bounded_value().unwrap(),
+            )
+            .unwrap();
+            store.publish_pending_view(&pending, copy, capture, render, cancelled)
+        };
+        let mut other = capture();
+        other.start.content_sha256 = "f".repeat(64);
+        assert!(attempt(other, &|| false).is_none());
+        let mut changed = capture();
+        changed.conversation.messages.swap(0, 1);
+        assert!(attempt(changed, &|| false).is_none());
+        assert!(backend.0.lock().unwrap().writes.is_empty());
+        // Shutdown while writing the first batch: finish that RPC but
+        // neither drain the archive nor publish the partial manifest.
+        let once_written = || !backend.0.lock().unwrap().writes.is_empty();
+        assert!(attempt(capture(), &once_written).is_none());
+        assert_eq!(backend.0.lock().unwrap().writes.len(), 1);
+        assert!(cache::header_for_append(store).is_none());
+        backend.0.lock().unwrap().fail_head = true;
+        assert!(attempt(capture(), &|| false).is_none());
+        backend.0.lock().unwrap().fail_head = false;
+        assert!(cache::header_for_append(store).is_none());
+        assert!(
+            store
+                .saved_transcript_page(Some(2), Some(revision))
+                .is_some()
+        );
+    }
+    let view = store
+        .publish_pending_view(&pending, prefix, capture(), render, &|| false)
+        .unwrap();
+    let cursor = view.cursor.unwrap();
+    let base = cursor.base.unwrap();
+    assert_eq!(base.revision, revision);
+    assert_eq!(base.common_prefix, count);
+    assert_eq!(cursor.before + view.transcript.len(), count + 1);
+    assert_eq!(view.transcript.last().unwrap().text, "message-2-0");
+    let saved = store.fresh_read_model().unwrap();
+    assert_eq!(backend.0.lock().unwrap().record_reads, reads);
+    let replayed = SessionReadModel::from_validated(
+        store,
+        RemoteValidatedRead::open(store.clone()).unwrap(),
+        full,
+    )
+    .unwrap();
+    assert_eq!(saved.conversation, replayed.conversation);
+    assert_eq!(
+        serde_json::to_value(&saved.transcript).unwrap(),
+        serde_json::to_value(&replayed.transcript).unwrap()
+    );
 }

@@ -1,8 +1,8 @@
 //! Rewindable rows for an immutable display revision, independent of the
 //! disposable cache. The offset table and digests never leave this process.
 use super::super::{
-    AppTranscriptMessage, AppTranscriptPage, CachedTranscriptPage, DisplayRows, TranscriptRowRef,
-    cache,
+    AppTranscriptMessage, AppTranscriptPage, CachedTranscriptPage, DisplayRows, PrefixIdentities,
+    TranscriptRowRef, cache,
 };
 use crate::core::session_read_cache::TranscriptWindow;
 use ring::digest::{Context, Digest, SHA256, digest};
@@ -19,6 +19,48 @@ use std::{
     io::{Read, Seek, SeekFrom},
     sync::Mutex,
 };
+
+// A writer advancing the journal can veto startup publication before it
+// reaches the prefix. Keep just its bounded certificate beside the old cursor,
+// not a second resident history. A short or altered file is a cache miss.
+pub(super) struct StagedPrefix {
+    file: File,
+    bytes: usize,
+    digest: Digest,
+}
+
+impl StagedPrefix {
+    pub(super) fn write(prefix: PrefixIdentities) -> Option<Self> {
+        let mut file = tempfile::tempfile().ok()?;
+        let encoded = prefix.into_encoded_cache()?;
+        let (bytes, digest) = write_large_row(
+            &mut file,
+            &encoded,
+            proteus_contracts::contracts::SESSION_STORAGE_MAX_CACHE_BYTES,
+        )?;
+        Some(Self {
+            file,
+            bytes,
+            digest,
+        })
+    }
+
+    pub(super) fn read(mut self) -> Option<PrefixIdentities> {
+        use std::io::{Read, Seek};
+        if self.file.metadata().ok()?.len() != self.bytes as u64 {
+            return None;
+        }
+        self.file.rewind().ok()?;
+        let mut data = vec![0; self.bytes];
+        self.file.read_exact(&mut data).ok()?;
+        if digest(&SHA256, &data).as_ref() != self.digest.as_ref() {
+            return None;
+        }
+        let value = serde_json::from_slice(&data).ok()?;
+        drop(data);
+        PrefixIdentities::decode_cache(value)
+    }
+}
 
 pub(super) type ResultPages =
     std::collections::HashMap<usize, (crate::model_standard::StoredToolOutput, usize)>;

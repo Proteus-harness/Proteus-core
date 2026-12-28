@@ -356,6 +356,7 @@ pub(super) async fn refresh_after_turn(
                 && let Some(view) = store.publish_sealed_view(
                     capture,
                     super::transcript::journal_transcript_append_committed,
+                    &|| stop.is_cancelled() || obsolete.is_cancelled(),
                 )
             {
                 crate::release_unused_allocator_pages();

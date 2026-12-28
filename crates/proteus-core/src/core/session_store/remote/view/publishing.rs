@@ -58,6 +58,7 @@ pub(in super::super) struct PublishingTranscript {
     pub(super) rows: PendingRows,
     pub(super) context_summary: AppContextHistorySummary,
     pub(super) usage: Arc<SessionUsageSnapshot>,
+    prefix: std::sync::Mutex<Option<staged::StagedPrefix>>,
     _permit: SemaphorePermit<'static>,
 }
 
@@ -145,8 +146,21 @@ impl PublishingTranscript {
             rows,
             context_summary,
             usage: Arc::new(usage),
+            prefix: Default::default(),
             _permit: reservation.permit,
         }
+    }
+
+    pub(super) fn keep_prefix(&self, prefix: super::PrefixIdentities) {
+        let file = staged::StagedPrefix::write(prefix);
+        *self.prefix.lock().unwrap() = file;
+    }
+
+    // No waiting for publication. Only one contiguous turn can use the
+    // unpublished baseline; the original cursor keeps its immutable rows.
+    pub(super) fn take_prefix(&self) -> Option<super::PrefixIdentities> {
+        let file = self.prefix.lock().ok()?.take()?;
+        file.read()
     }
 
     // An unavailable live stamp is not evidence that a different revision is current.

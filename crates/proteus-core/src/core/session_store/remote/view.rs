@@ -287,8 +287,13 @@ impl RemoteSessionStore {
                 #[cfg(feature = "memory-diagnostics")]
                 let trace =
                     crate::memory_diagnostics::Scope::new("startup.display.background_publish");
-                let saved =
-                    projection.save(&store, &source, &pending.usage, pending.rows.for_cache());
+                let saved = projection.save(
+                    &store,
+                    &source,
+                    &pending.usage,
+                    pending.rows.for_cache(),
+                    Some(&pending),
+                );
                 #[cfg(feature = "memory-diagnostics")]
                 trace.sample(
                     "startup.display.background_save_returned",
@@ -311,7 +316,7 @@ impl RemoteSessionStore {
         #[cfg(feature = "memory-diagnostics")]
         trace.sample("startup.display.cache_publish.begin", &[]);
         let context_summary = projection.context_summary.clone();
-        let saved = projection.save(self, &source, &usage, transcript.for_cache());
+        let saved = projection.save(self, &source, &usage, transcript.for_cache(), None);
         // A send can advance the journal between opening the snapshot and
         // saving its index. Serve that immutable revision to scrolling clients
         // under the same memory budget as deferred publication, never as HEAD.

@@ -120,3 +120,31 @@ fn streaming_row_does_not_return_a_descriptor_after_a_write_failure() {
     assert!(write_large_row(&mut file, &row, expected.len()).is_none());
     assert_eq!(file.0, expected[..CHUNK_BYTES + 121]);
 }
+
+#[test]
+fn pending_prefix_round_trips_and_rejects_damaged_storage() {
+    use std::io::{Seek, Write};
+    let stage = || {
+        let mut prefix = PrefixIdentities::default();
+        prefix.history = vec![[7; 32], [8; 32]];
+        StagedPrefix::write(prefix).unwrap()
+    };
+    assert_eq!(stage().read().unwrap().history, [[7; 32], [8; 32]]);
+    let mut changed = stage();
+    changed.file.rewind().unwrap();
+    // A changed fingerprint can still be valid JSON and base64.
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut changed.file, &mut data).unwrap();
+    let offset = data.windows(5).position(|part| part == b"BwcHB").unwrap();
+    data[offset] = b'C';
+    assert!(serde_json::from_slice::<serde_json::Value>(&data).is_ok());
+    changed.file.rewind().unwrap();
+    changed.file.write_all(&data).unwrap();
+    assert!(changed.read().is_none());
+    let short = stage();
+    short.file.set_len(short.bytes as u64 - 1).unwrap();
+    assert!(short.read().is_none());
+    let mut long = stage();
+    long.file.write_all(b" ").unwrap();
+    assert!(long.read().is_none());
+}

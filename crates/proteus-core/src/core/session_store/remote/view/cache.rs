@@ -1020,7 +1020,7 @@ pub(super) fn save_model(
         cursor,
         CacheConversation::Borrowed(&model.conversation.messages),
         Cow::Borrowed(&model.conversation.model_context),
-        RowsRef::Full(&model.transcript),
+        ProjectionRows::Full(RowsRef::Full(&model.transcript)),
         model.prefix.as_ref().map(CachePrefix::Borrowed),
     )
 }
@@ -1045,7 +1045,7 @@ pub(super) fn save_replay(
         Some(cursor),
         CacheConversation::Owned(state.conversation.messages),
         Cow::Owned(state.conversation.model_context),
-        rows.for_cache(),
+        ProjectionRows::Full(rows.for_cache()),
         Some(CachePrefix::Owned(prefix)),
     )
     .is_some()
@@ -1077,7 +1077,7 @@ pub(super) fn save_owned_view(
         cursor,
         CacheConversation::Owned(conversation.messages),
         Cow::Owned(conversation.model_context),
-        RowsRef::Full(&transcript),
+        ProjectionRows::Full(RowsRef::Full(&transcript)),
         prefix.map(CachePrefix::Owned),
     )
     .is_some();
@@ -1104,13 +1104,14 @@ pub(super) struct StartupProjection {
 
 impl StartupProjection {
     pub(super) fn save(
-        self,
+        mut self,
         store: &RemoteSessionStore,
         source: &RemoteCacheSource,
         usage: &SessionUsageSnapshot,
         rows: RowsRef<'_>,
+        pending: Option<&PublishingTranscript>,
     ) -> Option<AppContextHistorySummary> {
-        save_model_sections(
+        let saved = save_model_sections(
             store,
             source,
             ReadMetadata {
@@ -1121,9 +1122,17 @@ impl StartupProjection {
             None,
             CacheConversation::Startup(self.history, self.context_summary),
             Cow::Owned(self.context),
-            rows,
-            self.prefix.map(CachePrefix::Owned),
-        )
+            ProjectionRows::Full(rows),
+            Some(CachePrefix::Startup(&mut self.prefix)),
+        );
+        // The common failure during a send is an early rejected page write.
+        // If the prefix was already consumed, use the ordinary replay path.
+        if saved.is_none()
+            && let (Some(pending), Some(prefix)) = (pending, self.prefix)
+        {
+            pending.keep_prefix(prefix);
+        }
+        saved
     }
 }
 
@@ -1143,7 +1152,7 @@ pub(super) fn save_startup_model(
         context: std::mem::take(&mut model.conversation.model_context),
         prefix: model.prefix.take(),
     }
-    .save(store, source, &model.usage, rows)
+    .save(store, source, &model.usage, rows, None)
 }
 
 #[derive(Clone, Copy)]
@@ -1163,6 +1172,7 @@ impl DisplayRows {
 }
 
 enum CachePrefix<'a> {
+    Startup(&'a mut Option<PrefixIdentities>),
     Borrowed(&'a PrefixIdentities),
     Owned(PrefixIdentities),
 }
@@ -1170,6 +1180,7 @@ enum CachePrefix<'a> {
 impl CachePrefix<'_> {
     fn write(self, store: &RemoteSessionStore, source: &RemoteCacheSource) -> Option<String> {
         match self {
+            Self::Startup(slot) => Self::Owned(slot.take()?).write(store, source),
             Self::Borrowed(prefix) => write_prefix(store, source, prefix),
             Self::Owned(prefix) => {
                 let value = prefix.into_encoded_cache()?.into_bounded_value()?;
@@ -1204,6 +1215,7 @@ impl<'a> CacheConversation<'a> {
         self,
         store: &RemoteSessionStore,
         source: &RemoteCacheSource,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<(Section, SavedContextSummary<'a>)> {
         let (section, summary) = match self {
             Self::Borrowed(rows) => (
@@ -1217,7 +1229,7 @@ impl<'a> CacheConversation<'a> {
                 let section = if rows.len() <= PAGE_ROWS {
                     write_transcript(store, source, &rows)
                 } else {
-                    write_transcript_iter(store, source, rows.into_iter())
+                    write_transcript_iter(store, source, rows.into_iter(), cancelled)
                 }?;
                 (section, SavedContextSummary::Computed(summary))
             }
@@ -1226,7 +1238,7 @@ impl<'a> CacheConversation<'a> {
                 // owners so written pages can release the original messages.
                 let section = match history {
                     StartupHistory::Full(rows) => {
-                        write_transcript_iter(store, source, rows.into_iter())
+                        write_transcript_iter(store, source, rows.into_iter(), cancelled)
                     }
                     StartupHistory::Plain { rows, .. } => {
                         pages::write_plain_history(store, source, rows)
@@ -1253,6 +1265,49 @@ impl SavedContextSummary<'_> {
     }
 }
 
+pub(super) struct PendingAppend<'a> {
+    pub(super) original: &'a PublishingTranscript,
+    pub(super) added: &'a [AppTranscriptMessage],
+    pub(super) cancelled: &'a dyn Fn() -> bool,
+}
+
+enum ProjectionRows<'a> {
+    Full(RowsRef<'a>),
+    Append(PendingAppend<'a>),
+}
+
+pub(super) fn save_pending_append(
+    store: &RemoteSessionStore,
+    source: &RemoteCacheSource,
+    conversation: proteus_contracts::contracts::StorageConversation,
+    usage: &SessionUsageSnapshot,
+    append: PendingAppend<'_>,
+    prefix: PrefixIdentities,
+) -> Option<SessionReadView> {
+    if (append.cancelled)() {
+        return None;
+    }
+    let summary = summary(store, &conversation.messages).ok()?;
+    let cursor = RemoteJournalCursor {
+        snapshot: source.snapshot.clone(),
+    };
+    save_model_sections(
+        store,
+        source,
+        ReadMetadata {
+            summary: &summary,
+            revision: conversation.revision.history_revision,
+            usage,
+        },
+        Some(&cursor),
+        CacheConversation::Owned(conversation.messages),
+        Cow::Owned(conversation.model_context),
+        ProjectionRows::Append(append),
+        Some(CachePrefix::Owned(prefix)),
+    )?;
+    load_published_view(store, source)
+}
+
 fn save_model_sections(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
@@ -1260,7 +1315,7 @@ fn save_model_sections(
     cursor: Option<&RemoteJournalCursor>,
     messages: CacheConversation<'_>,
     observations: Cow<'_, [ModelContextObservation]>,
-    rows: RowsRef<'_>,
+    rows: ProjectionRows<'_>,
     prefix: Option<CachePrefix<'_>>,
 ) -> Option<AppContextHistorySummary> {
     if !SessionReadModel::matches_parts(
@@ -1273,13 +1328,26 @@ fn save_model_sections(
     }
     // As for an append, validate the old HEAD without retaining its model
     // request ledger. Only its source and transcript establish the base.
-    let previous = header_for_append(store).map(|header| (header.source, header.transcript));
-    let (conversation, context_summary) = messages.write(store, source)?;
-    let transcript = match rows {
-        RowsRef::Full(rows) => write_transcript(store, source, rows)?,
-        RowsRef::Text(rows) => write_transcript(store, source, rows)?,
-        RowsRef::Staged(rows) => pages::write_staged(store, source, rows)?,
+    let (rows, previous, append) = match rows {
+        ProjectionRows::Full(rows) => (
+            rows,
+            header_for_append(store).map(|header| (header.source, header.transcript)),
+            None,
+        ),
+        ProjectionRows::Append(append) => (append.original.rows.for_cache(), None, Some(append)),
     };
+    // A pending projection can span the entire archive. Shutdown and newer
+    // turns drain the admitted RPC, not every remaining page of stale work.
+    let cancelled = || append.as_ref().is_some_and(|a| (a.cancelled)());
+    let (conversation, context_summary) = messages.write(store, source, &cancelled)?;
+    let transcript = match rows {
+        RowsRef::Full(rows) => write_transcript_iter(store, source, rows.iter(), &cancelled)?,
+        RowsRef::Text(rows) => write_transcript_iter(store, source, rows.iter(), &cancelled)?,
+        RowsRef::Staged(rows) => pages::write_staged(store, source, rows, &cancelled)?,
+    };
+    if cancelled() {
+        return None;
+    }
     let context = write_section(store, source, observations.as_ref())?;
     drop(observations);
     let base = previous.and_then(|(old_source, old_transcript)| {
@@ -1309,9 +1377,31 @@ fn save_model_sections(
         update_tools(store, source, &mut tools, rows)?;
     } else if let RowsRef::Staged(rows) = rows {
         for &index in rows.tools.values() {
+            if cancelled() {
+                return None;
+            }
             update_tools(store, source, &mut tools, &[rows.read(index)?])?;
         }
     }
+    // Publish every leaf under the *new* verified source. The old startup
+    // cursor stays readable but never becomes HEAD after the journal moves.
+    let (transcript, base) = if let Some(PendingAppend {
+        original, added, ..
+    }) = &append
+    {
+        if cancelled() {
+            return None;
+        }
+        let base = AppTranscriptBase {
+            revision: original.revision.clone(),
+            common_prefix: transcript.rows,
+        };
+        let extended = append_transcript(store, source, transcript, added)?;
+        update_tools(store, source, &mut tools, added)?;
+        (extended, Some(base))
+    } else {
+        (transcript, base)
+    };
     let header = Header {
         format: FORMAT,
         source: source.clone(),
@@ -1327,6 +1417,9 @@ fn save_model_sections(
         tools,
         prefix: prefix.and_then(|index| index.write(store, source)),
     };
+    if cancelled() {
+        return None;
+    }
     publish(store, &header)?;
     Some(header.context_summary)
 }

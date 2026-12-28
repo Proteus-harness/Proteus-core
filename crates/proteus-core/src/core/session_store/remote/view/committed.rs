@@ -198,11 +198,75 @@ impl RemoteSessionStore {
         &self,
         sealed: SealedDisplayCapture,
         render_append: RenderAppend,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<SessionReadView> {
-        let previous = cache::header_for_append(self)?;
+        let Some(previous) = cache::header_for_append(self) else {
+            // A concurrent send may have vetoed the first cache publication.
+            // Require the exact starting cursor; no gap repair on this path.
+            let base = RemoteCacheSource {
+                snapshot: sealed.start.clone(),
+            };
+            if cancelled() {
+                return None;
+            }
+            let pending = self.publishing_transcript(Some(&base.revision()?))?;
+            let prefix = pending.take_prefix()?;
+            let committed = self.hydrate_display_capture(sealed, &base)?;
+            return self.publish_pending_view(
+                &pending,
+                prefix,
+                committed,
+                render_append,
+                cancelled,
+            );
+        };
         previous.prefix.as_ref()?;
         let committed = self.hydrate_display_capture(sealed, &previous.source)?;
         self.publish_committed_view(previous, committed, render_append)
+    }
+
+    pub(super) fn publish_pending_view(
+        &self,
+        pending: &PublishingTranscript,
+        prefix: PrefixIdentities,
+        committed: CommittedDisplay,
+        render_append: RenderAppend,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<SessionReadView> {
+        let CommittedDisplay {
+            start,
+            end,
+            conversation,
+            usage,
+            records,
+        } = committed;
+        if cancelled()
+            || (RemoteCacheSource { snapshot: start }).revision()? != pending.revision
+            || conversation.revision != end.revision
+            || usage.session_id != self.session_id()
+        {
+            return None;
+        }
+        let (prefix, added) = verified_append(
+            prefix,
+            pending.context_summary.messages,
+            &conversation.messages,
+            records,
+            &usage.requests,
+            render_append,
+        )?;
+        cache::save_pending_append(
+            self,
+            &RemoteCacheSource { snapshot: end },
+            conversation,
+            &usage,
+            cache::PendingAppend {
+                original: pending,
+                added: &added.transcript,
+                cancelled,
+            },
+            prefix,
+        )
     }
 
     pub(super) fn publish_committed_view(
@@ -240,7 +304,7 @@ impl RemoteSessionStore {
         source: &RemoteCacheSource,
         conversation: proteus_contracts::contracts::StorageConversation,
         usage: SessionUsageSnapshot,
-        mut records: DisplayRecords,
+        records: DisplayRecords,
         render_append: RenderAppend,
         fallback: Option<SessionReadView>,
     ) -> Option<SessionReadView> {
@@ -249,40 +313,17 @@ impl RemoteSessionStore {
         {
             return None;
         }
-        let mut prefix = cache::read_prefix(self, previous.prefix.as_deref()?)?;
+        let prefix = cache::read_prefix(self, previous.prefix.as_deref()?)?;
         let count = previous.conversation.rows;
         let history = &conversation.messages;
-        let baseline = std::mem::take(&mut prefix.history);
-        // Independent display appends always preserve the canonical prefix; a
-        // compaction, reset or different content requires a complete projection.
-        if baseline.len() != count
-            || history
-                .get(..count)?
-                .iter()
-                .zip(&baseline)
-                .any(|(message, expected)| {
-                    history_message_sha256(message).ok().as_ref() != Some(expected)
-                })
-        {
-            return None;
-        }
-        let added = render_append(
-            &mut records,
-            &mut prefix,
-            &baseline,
-            history.len(),
+        let (prefix, added) = verified_append(
+            prefix,
+            count,
+            history,
+            records,
             &usage.requests,
-        )
-        .ok()??;
-        // The staged journal file is no longer an input to cache publication.
-        drop(records);
-        if history.len().checked_sub(count)? != added.conversation_appended {
-            return None;
-        }
-        prefix.history = baseline;
-        for message in &history[count..] {
-            prefix.history.push(history_message_sha256(message).ok()?);
-        }
+            render_append,
+        )?;
         let mut next = previous.with_usage(usage);
         let base = AppTranscriptBase {
             revision: next.source.revision()?,
@@ -341,4 +382,48 @@ impl RemoteSessionStore {
             Some(view)
         })
     }
+}
+
+// Published and still-pending baselines require exactly the same independent
+// suffix and canonical prefix checks. Fail closed on either mismatch.
+fn verified_append(
+    mut prefix: PrefixIdentities,
+    count: usize,
+    history: &[CanonicalMessage],
+    mut records: DisplayRecords,
+    requests: &[ModelRequestUsage],
+    render_append: RenderAppend,
+) -> Option<(PrefixIdentities, SessionTranscriptAppend)> {
+    let baseline = std::mem::take(&mut prefix.history);
+    // Independent display appends always preserve the canonical prefix; a
+    // compaction, reset or different content requires a complete projection.
+    if baseline.len() != count
+        || history
+            .get(..count)?
+            .iter()
+            .zip(&baseline)
+            .any(|(message, expected)| {
+                history_message_sha256(message).ok().as_ref() != Some(expected)
+            })
+    {
+        return None;
+    }
+    let added = render_append(
+        &mut records,
+        &mut prefix,
+        &baseline,
+        history.len(),
+        requests,
+    )
+    .ok()??;
+    // The staged journal file is no longer an input to cache publication.
+    drop(records);
+    if history.len().checked_sub(count)? != added.conversation_appended {
+        return None;
+    }
+    prefix.history = baseline;
+    for message in &history[count..] {
+        prefix.history.push(history_message_sha256(message).ok()?);
+    }
+    Some((prefix, added))
 }

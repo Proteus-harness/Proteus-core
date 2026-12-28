@@ -115,6 +115,7 @@ fn write_pages<T: Serialize>(
     rows: impl Iterator<Item = T>,
     section: &mut Section,
     pack_before: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<()> {
     write_measured_pages(
         store,
@@ -122,6 +123,7 @@ fn write_pages<T: Serialize>(
         rows.map(measure),
         section,
         pack_before,
+        cancelled,
         |row| serde_json::to_value(row).ok(),
     )
 }
@@ -137,6 +139,7 @@ fn write_measured_pages<T>(
     rows: impl Iterator<Item = Option<(T, usize)>>,
     section: &mut Section,
     pack_before: usize,
+    cancelled: &dyn Fn() -> bool,
     to_cache_value: impl Fn(T) -> Option<serde_json::Value>,
 ) -> Option<()> {
     let mut pending = PendingPack::default();
@@ -144,7 +147,7 @@ fn write_measured_pages<T>(
     let mut page = Vec::with_capacity(PAGE_ROWS);
     let mut bytes = 2usize;
     let mut submit = |page: &mut Vec<T>, bytes: usize| {
-        if section.pages.len() >= MAX_PAGES {
+        if section.pages.len() >= MAX_PAGES || cancelled() {
             return None;
         }
         let rows = page.len();
@@ -197,7 +200,7 @@ pub(in crate::core::session_store::remote::view) fn write_section<T: Serialize>(
     rows: &[T],
 ) -> Option<Section> {
     let mut section = Section::default();
-    write_pages(store, source, rows.iter(), &mut section, 0)?;
+    write_pages(store, source, rows.iter(), &mut section, 0, &|| false)?;
     Some(section)
 }
 
@@ -206,17 +209,18 @@ pub(in crate::core::session_store::remote::view) fn write_transcript<T: Serializ
     source: &RemoteCacheSource,
     rows: &[T],
 ) -> Option<Section> {
-    write_transcript_iter(store, source, rows.iter())
+    write_transcript_iter(store, source, rows.iter(), &|| false)
 }
 
 pub(super) fn write_transcript_iter<T: Serialize>(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
     rows: impl ExactSizeIterator<Item = T>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<Section> {
     let mut section = Section::default();
     let pack_before = rows.len().saturating_sub(PAGE_ROWS);
-    write_pages(store, source, rows, &mut section, pack_before)?;
+    write_pages(store, source, rows, &mut section, pack_before, cancelled)?;
     Some(section)
 }
 
@@ -233,6 +237,7 @@ pub(super) fn write_plain_history(
         rows.into_iter().map(measure),
         &mut section,
         pack_before,
+        &|| false,
         PlainHistoryMessage::into_cache_value,
     )?;
     Some(section)
@@ -242,6 +247,7 @@ pub(super) fn write_staged(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
     rows: &super::Staged,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<Section> {
     let mut section = Section::default();
     let pack_before = rows.len().saturating_sub(PAGE_ROWS);
@@ -259,6 +265,7 @@ pub(super) fn write_staged(
         iter,
         &mut section,
         pack_before,
+        cancelled,
         staged_row_value,
     )?;
     // A failed read can leave orphaned leaves, never a partial manifest.
@@ -428,6 +435,7 @@ pub(in crate::core::session_store::remote::view) fn append_section<
             .map(measure),
         &mut section,
         rows.saturating_sub(PAGE_ROWS),
+        &|| false,
         |row| match row {
             AppendRow::Old(row) => old_value(row),
             AppendRow::New(row) => serde_json::to_value(row).ok(),
@@ -451,7 +459,14 @@ pub(in crate::core::session_store::remote::view) fn extend_known_section<T: Seri
         return Some(section);
     }
     let _ = section.take_partial_tail();
-    write_pages(store, source, rows[section.rows..].iter(), &mut section, 0)?;
+    write_pages(
+        store,
+        source,
+        rows[section.rows..].iter(),
+        &mut section,
+        0,
+        &|| false,
+    )?;
     Some(section)
 }
 
