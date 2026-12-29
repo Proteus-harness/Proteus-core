@@ -247,6 +247,7 @@ pub(super) fn write_plain_history(
     store: &RemoteSessionStore,
     source: &RemoteCacheSource,
     rows: Vec<PlainHistoryMessage>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Option<Section> {
     let pack_before = rows.len().saturating_sub(PAGE_ROWS);
     let mut section = Section::default();
@@ -256,7 +257,7 @@ pub(super) fn write_plain_history(
         rows.into_iter().map(measure),
         &mut section,
         pack_before,
-        &|| false,
+        cancelled,
         PlainHistoryMessage::into_cache_value,
     )?;
     Some(section)

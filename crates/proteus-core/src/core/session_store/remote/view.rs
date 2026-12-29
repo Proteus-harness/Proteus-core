@@ -260,7 +260,7 @@ impl RemoteSessionStore {
             )
             // Preserve snapshot drop/release after Describe and before saving.
         };
-        let projection = cache::StartupProjection {
+        let mut projection = cache::StartupProjection {
             summary: summary.clone(),
             revision,
             context_summary: history.context_summary(),
@@ -277,6 +277,7 @@ impl RemoteSessionStore {
                 transcript,
                 projection.context_summary.clone(),
                 usage,
+                projection.prefix.take(),
             ));
             let page = pending.page(window).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending.clone());
@@ -332,6 +333,7 @@ impl RemoteSessionStore {
                 transcript,
                 context_summary,
                 usage,
+                None,
             ));
             let page = pending.page(window).map_err(anyhow::Error::msg)?;
             *self.handles.publishing.lock().unwrap() = Some(pending);

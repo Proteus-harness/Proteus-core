@@ -58,8 +58,15 @@ pub(in super::super) struct PublishingTranscript {
     pub(super) rows: PendingRows,
     pub(super) context_summary: AppContextHistorySummary,
     pub(super) usage: Arc<SessionUsageSnapshot>,
-    prefix: std::sync::Mutex<Option<staged::StagedPrefix>>,
+    prefix: std::sync::Mutex<Option<Prefix>>,
     _permit: SemaphorePermit<'static>,
+}
+
+// Exactly one owner: either the publisher finishing the old manifest or
+// the append certified against that same revision. Never copy the inventory.
+enum Prefix {
+    Ready(super::PrefixIdentities),
+    Staged(staged::StagedPrefix),
 }
 
 pub(crate) enum PendingRows {
@@ -131,6 +138,7 @@ impl PublishingTranscript {
         rows: PendingRows,
         context_summary: AppContextHistorySummary,
         usage: SessionUsageSnapshot,
+        prefix: Option<super::PrefixIdentities>,
     ) -> Self {
         // A send may displace HEAD while the background upload is still in
         // flight. The original cursor then lives until the reader closes.
@@ -146,21 +154,32 @@ impl PublishingTranscript {
             rows,
             context_summary,
             usage: Arc::new(usage),
-            prefix: Default::default(),
+            prefix: std::sync::Mutex::new(prefix.map(Prefix::Ready)),
             _permit: reservation.permit,
         }
     }
 
-    pub(super) fn keep_prefix(&self, prefix: super::PrefixIdentities) {
-        let file = staged::StagedPrefix::write(prefix);
-        *self.prefix.lock().unwrap() = file;
+    pub(super) fn publishing(&self) -> bool {
+        matches!(self.prefix.lock().unwrap().as_ref(), Some(Prefix::Ready(_)))
     }
 
-    // No waiting for publication. Only one contiguous turn can use the
-    // unpublished baseline; the original cursor keeps its immutable rows.
+    // A failed publisher may leave a long-lived cursor. Spill any unclaimed
+    // certificate as before. Never hold the mutex across I/O. A concurrent
+    // miss during staging is safe: the caller falls back to journal replay.
+    pub(super) fn stage_unclaimed(&self) {
+        let prefix = self.prefix.lock().unwrap().take();
+        if let Some(Prefix::Ready(value)) = prefix {
+            let staged = staged::StagedPrefix::write(value);
+            *self.prefix.lock().unwrap() = staged.map(Prefix::Staged);
+        }
+    }
+
     pub(super) fn take_prefix(&self) -> Option<super::PrefixIdentities> {
-        let file = self.prefix.lock().ok()?.take()?;
-        file.read()
+        let prefix = self.prefix.lock().ok()?.take()?;
+        match prefix {
+            Prefix::Ready(value) => Some(value),
+            Prefix::Staged(file) => file.read(),
+        }
     }
 
     // An unavailable live stamp is not evidence that a different revision is current.

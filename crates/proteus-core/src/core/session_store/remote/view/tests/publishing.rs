@@ -164,10 +164,22 @@ async fn immediate_scroll_and_pinned_history_survive_publication_or_concurrent_a
                 .saved_transcript_page(Some(rows.len() + 1), Some(&cursor.revision))
                 .is_none()
         );
+        // A fast turn can finish while the initial RPC is still blocked.
+        // It must claim the certificate immediately, not wait for rejection.
+        let early = (advance && count == 4097).then(|| {
+            let pending = live.publishing_transcript(Some(&cursor.revision)).unwrap();
+            assert!(pending.publishing());
+            let prefix = pending
+                .take_prefix()
+                .expect("handoff before first write returns");
+            assert!(!pending.publishing());
+            assert!(pending.take_prefix().is_none());
+            prefix
+        });
         resume.send(()).unwrap();
         if advance {
             failed.recv_timeout(Duration::from_secs(15)).unwrap();
-            check_failed_publication(&backend, &live, start, &cursor.revision, count).await;
+            check_failed_publication(&backend, &live, start, &cursor.revision, count, early).await;
         } else {
             tokio::time::timeout(Duration::from_secs(15), async {
                 while live.publishing_transcript(Some(&cursor.revision)).is_some() {
@@ -209,22 +221,30 @@ async fn check_failed_publication(
     start: proteus_contracts::contracts::StorageSnapshot,
     revision: &str,
     count: usize,
+    early: Option<PrefixIdentities>,
 ) {
     use crate::core::{JournalEntry, session_store::remote::snapshot::DisplayRecordWriter};
     use proteus_contracts::contracts::StorageConversation;
     let pending = store.publishing_transcript(Some(revision)).unwrap();
-    // The callback observes the rejected write just before the publisher can
-    // stage its certificate. Production never waits if the handoff isn't ready.
-    let prefix = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(prefix) = pending.take_prefix() {
-                break prefix;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+    let prefix = match early {
+        Some(prefix) => prefix,
+        None => {
+            // Check the late path too: let the failed writer spill the prefix
+            // before consumption. Only the fixture waits for this transition.
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if !pending.publishing()
+                        && let Some(prefix) = pending.take_prefix()
+                    {
+                        break prefix;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
         }
-    })
-    .await
-    .unwrap();
+    };
     assert!(pending.take_prefix().is_none());
     let end = RemoteCacheSource::read(store).unwrap().snapshot;
     let reads = backend.0.lock().unwrap().record_reads;

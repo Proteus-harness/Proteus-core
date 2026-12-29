@@ -1115,7 +1115,7 @@ pub(super) struct StartupProjection {
 
 impl StartupProjection {
     pub(super) fn save(
-        mut self,
+        self,
         store: &RemoteSessionStore,
         source: &RemoteCacheSource,
         usage: &SessionUsageSnapshot,
@@ -1134,14 +1134,15 @@ impl StartupProjection {
             CacheConversation::Startup(self.history, self.context_summary),
             Cow::Owned(self.context),
             ProjectionRows::Full(rows),
-            Some(CachePrefix::Startup(&mut self.prefix)),
+            match pending {
+                Some(pending) => Some(CachePrefix::Startup(pending)),
+                None => self.prefix.map(CachePrefix::Owned),
+            },
         );
-        // The common failure during a send is an early rejected page write.
-        // If the prefix was already consumed, use the ordinary replay path.
         if saved.is_none()
-            && let (Some(pending), Some(prefix)) = (pending, self.prefix)
+            && let Some(pending) = pending
         {
-            pending.keep_prefix(prefix);
+            pending.stage_unclaimed();
         }
         saved
     }
@@ -1183,21 +1184,30 @@ impl DisplayRows {
 }
 
 enum CachePrefix<'a> {
-    Startup(&'a mut Option<PrefixIdentities>),
+    Startup(&'a PublishingTranscript),
     Borrowed(&'a PrefixIdentities),
     Owned(PrefixIdentities),
 }
 
 impl CachePrefix<'_> {
-    fn write(self, store: &RemoteSessionStore, source: &RemoteCacheSource) -> Option<String> {
-        match self {
-            Self::Startup(slot) => Self::Owned(slot.take()?).write(store, source),
-            Self::Borrowed(prefix) => write_prefix(store, source, prefix),
-            Self::Owned(prefix) => {
-                let value = prefix.into_encoded_cache()?.into_bounded_value()?;
-                write_prefix_value(store, source, value)
-            }
-        }
+    // A claimed prefix cancels the old publication, unlike a failed optional
+    // prefix write, which still permits a valid, non-extendible display.
+    fn write(
+        self,
+        store: &RemoteSessionStore,
+        source: &RemoteCacheSource,
+    ) -> Option<Option<String>> {
+        let owned = match self {
+            Self::Startup(pending) => pending.take_prefix()?,
+            Self::Borrowed(prefix) => return Some(write_prefix(store, source, prefix)),
+            Self::Owned(prefix) => prefix,
+        };
+        Some(
+            owned
+                .into_encoded_cache()
+                .and_then(|encoded| encoded.into_bounded_value())
+                .and_then(|value| write_prefix_value(store, source, value)),
+        )
     }
 }
 
@@ -1252,7 +1262,7 @@ impl<'a> CacheConversation<'a> {
                         write_transcript_iter(store, source, rows.into_iter(), cancelled)
                     }
                     StartupHistory::Plain { rows, .. } => {
-                        pages::write_plain_history(store, source, rows)
+                        pages::write_plain_history(store, source, rows, cancelled)
                     }
                 }?;
                 (section, SavedContextSummary::Computed(summary))
@@ -1349,7 +1359,12 @@ fn save_model_sections(
     };
     // A pending projection can span the entire archive. Shutdown and newer
     // turns drain the admitted RPC, not every remaining page of stale work.
-    let cancelled = || append.as_ref().is_some_and(|a| (a.cancelled)());
+    let append_cancelled = || append.as_ref().is_some_and(|a| (a.cancelled)());
+    // The next completed turn may already have claimed the prefix while we
+    // are still reading cached pages. Drain only the in-flight request.
+    let cancelled = || {
+        append_cancelled() || matches!(&prefix, Some(CachePrefix::Startup(p)) if !p.publishing())
+    };
     let (conversation, context_summary) = messages.write(store, source, &cancelled)?;
     let transcript = match rows {
         RowsRef::Full(rows) => write_transcript_iter(store, source, rows.iter(), &cancelled)?,
@@ -1426,9 +1441,12 @@ fn save_model_sections(
         cursor: cursor.cloned(),
         base,
         tools,
-        prefix: prefix.and_then(|index| index.write(store, source)),
+        prefix: match prefix {
+            Some(index) => index.write(store, source)?,
+            None => None,
+        },
     };
-    if cancelled() {
+    if append_cancelled() {
         return None;
     }
     publish(store, &header)?;
