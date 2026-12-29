@@ -115,32 +115,32 @@ impl TranscriptReplay<'_> {
             timestamps: TranscriptTimestamps::for_records(records, start),
             ..Default::default()
         };
-        let final_results = records
-            .iter()
-            .filter_map(|record| match &record.entry {
-                JournalEntry::ToolResultRecorded(tool) => Some(tool.result.call_id.clone()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-        Self {
-            metrics: Default::default(),
-            state,
-            visibility,
-            final_results,
-            subagent_bindings: records
-                .iter()
-                .filter_map(|record| match &record.entry {
-                    JournalEntry::SubagentSessionBoundRecorded(binding) => Some((
+        let mut final_results = HashSet::new();
+        let mut subagent_bindings = HashMap::new();
+        for record in records {
+            match &record.entry {
+                JournalEntry::ToolResultRecorded(tool) => {
+                    final_results.insert(tool.result.call_id.clone());
+                }
+                JournalEntry::SubagentSessionBoundRecorded(binding) => {
+                    subagent_bindings.insert(
                         binding.source_call_id.clone(),
                         TranscriptSubagentLink {
                             child_thread_id: binding.child_thread_id,
                             session_id: binding.session_id,
                             session_dir: binding.session_dir.clone(),
                         },
-                    )),
-                    _ => None,
-                })
-                .collect(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Self {
+            metrics: Default::default(),
+            state,
+            visibility,
+            final_results,
+            subagent_bindings,
         }
     }
 

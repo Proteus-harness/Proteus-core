@@ -146,10 +146,10 @@ impl HookHandler for ProcessHookAdapter {
                 _ => None,
             };
             if let Some(rows) = rows
-                && history_runs::eligible(rows)
+                && let Some(admitted) = history_runs::admit(rows)
             {
                 if *self.primed.lock().unwrap() == Some(key) {
-                    if let Some(packed) = history_runs::packed(rows) {
+                    if let Some(packed) = history_runs::pack_admitted(admitted) {
                         *rows = packed;
                     }
                 } else {

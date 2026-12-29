@@ -72,10 +72,11 @@ impl ContextBuilder for ProcessContextBuilder {
         });
         let response: ProcessContextResponse = self
             .client
-            .invoke_with_dispatcher_and_cancellation(
+            .invoke_with_dispatcher_factory(
                 PROCESS_CONTEXT_BUILD_METHOD,
                 request,
-                dispatcher,
+                |input| super::host_rpc::encode_task_input(input, |input| &mut input.task.text),
+                move |_| dispatcher,
                 &cancellation,
             )
             .await?;

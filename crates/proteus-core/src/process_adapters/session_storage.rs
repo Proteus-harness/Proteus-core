@@ -393,12 +393,10 @@ fn prefix_request(
     if count < 8 {
         return None;
     }
-    let bytes = serde_json::to_vec(&commit.entry).ok()?;
-    if bytes.len() < MIN_PREFIX_ENTRY_BYTES {
+    if crate::json_size::encoded_len(&commit.entry, MIN_PREFIX_ENTRY_BYTES - 1).is_some() {
         return None;
     }
-    let digest = crate::digest_hex::sha256(&bytes);
-    drop(bytes);
+    let digest = crate::digest_hex::json_sha256_hex(&commit.entry).ok()?;
     let mut params = serde_json::to_value(request).ok()?;
     // Providers may splice small instructions into the conversation.
     // Refer to the immutable rows by ID, leaving user input and the current

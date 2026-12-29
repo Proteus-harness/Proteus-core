@@ -246,6 +246,11 @@ impl<'a> Resume<'a> {
         for row in &state.conversation.messages[receipt.offset..] {
             ensure!(self.seen.insert(row.id), "duplicate resume message id");
         }
+        if receipt.done {
+            // The final page has passed duplicate detection. Release its scratch
+            // index before evicting across the whole history.
+            self.seen = HashSet::new();
+        }
         // evict retains a hot tail per slice. Merge adjacent equal-sized runs
         // of pages like binary carries, then apply one global budget at EOF.
         // Unlike rescanning the prefix per RPC, each row is visited O(log n)

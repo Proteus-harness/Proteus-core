@@ -15,6 +15,12 @@ use super::{ProcessExportClient, ProcessExportConfig};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+#[derive(serde::Serialize)]
+struct BorrowedVisibilityBatch<'a> {
+    cwd: &'a Path,
+    tools: &'a [ToolSpec],
+}
+
 pub struct ProcessApprovalPolicy {
     client: Arc<ProcessExportClient>,
     batching: bool,
@@ -55,18 +61,12 @@ impl ApprovalPolicy for ProcessApprovalPolicy {
         cwd: &Path,
         tools: &[ToolSpec],
     ) -> Result<Vec<PolicyDecision>> {
-        use crate::contracts::{
-            PROCESS_POLICY_VISIBILITY_BATCH_METHOD, ProcessModuleResponse,
-            ProcessPolicyVisibilityBatchInput,
-        };
+        use crate::contracts::{PROCESS_POLICY_VISIBILITY_BATCH_METHOD, ProcessModuleResponse};
         let client = self
             .client
             .with_timeout_cap(std::time::Duration::from_secs(5));
         if self.batching {
-            let input = ProcessPolicyVisibilityBatchInput {
-                cwd: cwd.to_path_buf(),
-                tools: tools.to_vec(),
-            };
+            let input = BorrowedVisibilityBatch { cwd, tools };
             let reply: ProcessModuleResponse<Vec<PolicyDecision>> = client
                 .invoke(PROCESS_POLICY_VISIBILITY_BATCH_METHOD, &input)
                 .await?;
@@ -121,6 +121,34 @@ impl ApprovalPolicy for ProcessApprovalPolicy {
             Err(error) => PolicyDecision::Deny {
                 reason: format!("process policy failed: {error:#}"),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{contracts::ProcessPolicyVisibilityBatchInput, domain::ToolSafety};
+
+    #[test]
+    fn borrowed_visibility_catalogue_matches_the_contract() {
+        let cwd = Path::new("рабочая/папка");
+        let tools = [ToolSpec::new(
+            "read_fixture",
+            "Read fixture only",
+            serde_json::json!({"type": "object", "properties": {"путь": {"type": "string"}}}),
+            ToolSafety::ReadOnly,
+        )];
+        for tools in [&tools[..], &tools[..0]] {
+            let legacy = ProcessPolicyVisibilityBatchInput {
+                cwd: cwd.to_path_buf(),
+                tools: tools.to_vec(),
+            };
+            let borrowed = BorrowedVisibilityBatch { cwd, tools };
+            assert_eq!(
+                serde_json::to_vec(&legacy).unwrap(),
+                serde_json::to_vec(&borrowed).unwrap(),
+            );
         }
     }
 }

@@ -23,12 +23,20 @@ pub(super) fn encode(mut input: ProcessModelInput) -> Result<Value> {
         instruction_bytes >= WIDE_INSTRUCTIONS_BYTES
     });
     let move_messages = input.request.messages.len() >= WIDE_HISTORY_ROWS;
-    if !move_instructions && !move_messages {
+    // Don't transfer large spare buffers from a truncated top-level value.
+    let move_metadata = match &input.request.metadata {
+        Value::String(s) => s.len() == s.capacity(),
+        Value::Array(items) => items.len() == items.capacity(),
+        Value::Object(_) => true,
+        _ => false,
+    };
+    if !move_instructions && !move_messages && !move_metadata {
         return to_value(input);
     }
 
     let instructions = move_instructions.then(|| std::mem::take(&mut input.request.instructions));
     let messages = move_messages.then(|| std::mem::take(&mut input.request.messages));
+    let metadata = move_metadata.then(|| std::mem::take(&mut input.request.metadata));
     let mut wire = to_value(&input)?;
     let Some(request) = wire.get_mut("request").filter(|value| {
         let vacant = |key| {
@@ -39,19 +47,26 @@ pub(super) fn encode(mut input: ProcessModelInput) -> Result<Value> {
         };
         (instructions.is_none() || vacant("instructions"))
             && (messages.is_none() || vacant("messages"))
+            && (metadata.is_none() || value.get("metadata").is_some_and(Value::is_null))
     }) else {
-        // The typed request remains authoritative if either wire slot changes.
+        // The typed request remains authoritative if a wire slot changes.
         if let Some(instructions) = instructions {
             input.request.instructions = instructions;
         }
         if let Some(messages) = messages {
             input.request.messages = messages;
         }
+        if let Some(metadata) = metadata {
+            input.request.metadata = metadata;
+        }
         drop(wire);
         return to_value(input);
     };
     drop(input);
 
+    if let Some(metadata) = metadata {
+        request["metadata"] = metadata;
+    }
     if let Some(instructions) = instructions {
         let mut encoded = Vec::with_capacity(instructions.len());
         for instruction in instructions {
@@ -232,6 +247,31 @@ mod tests {
             if mode < 2 {
                 let value = if mode == 0 { data } else { &data["text"] };
                 assert_eq!(value.as_str().unwrap().as_ptr() == owner, expect_move);
+            }
+        }
+    }
+
+    #[test]
+    fn model_metadata_transfers_tight_text_but_not_spare_capacity() {
+        for spare in [0, 256 * 1024] {
+            let mut text = String::with_capacity(1 + spare);
+            text.push('x');
+            let ptr = text.as_ptr();
+            let request = CanonicalModelRequest::new(ModelRef::new("fixture", "model"), vec![])
+                .with_metadata(Value::String(text));
+            let input = ProcessModelInput {
+                request,
+                stream: false,
+            };
+            let expected = to_value(&input).unwrap();
+            let wire = encode(input).unwrap();
+            assert_eq!(wire, expected);
+            let Value::String(text) = &wire["request"]["metadata"] else {
+                panic!()
+            };
+            assert_eq!(text.capacity(), text.len());
+            if spare == 0 {
+                assert_eq!(text.as_ptr(), ptr);
             }
         }
     }

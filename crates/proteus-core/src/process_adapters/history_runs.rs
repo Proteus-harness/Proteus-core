@@ -78,11 +78,17 @@ fn marker(first: &Row, count: usize) -> Row {
     row
 }
 
-pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
-    if !eligible(rows) {
-        return None;
-    }
+pub(super) struct EligibleRows<'a>(&'a [Row]);
 
+pub(super) fn admit(rows: &[Row]) -> Option<EligibleRows<'_>> {
+    eligible(rows).then_some(EligibleRows(rows))
+}
+
+pub(super) fn packed(rows: &[Row]) -> Option<Vec<Row>> {
+    pack_admitted(admit(rows)?)
+}
+
+pub(super) fn pack_admitted(EligibleRows(rows): EligibleRows<'_>) -> Option<Vec<Row>> {
     // Eligibility checked the complete immutable opening. Each adjacent
     // pair of admitted references collapses one row on the wire. A chat
     // with isolated references cannot repay the cost of cloning its rows.

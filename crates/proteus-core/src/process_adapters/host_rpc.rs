@@ -25,6 +25,37 @@ pub(super) fn encode<T: Serialize>(value: T, method: &str) -> Result<Value, Proc
     })
 }
 
+/// Transfer a large exactly-sized task body into the existing JSON field.
+pub(super) fn encode_task_input<T: Serialize>(
+    input: &mut T,
+    task_text: fn(&mut T) -> &mut String,
+) -> serde_json::Result<Value> {
+    let text = task_text(input);
+    if text.len() < 128 * 1024 || text.len() != text.capacity() {
+        return serde_json::to_value(&*input);
+    }
+    let text = std::mem::take(text);
+    match serde_json::to_value(&*input) {
+        Ok(mut value) => {
+            if let Some(slot) = value
+                .pointer_mut("/task/text")
+                .filter(|slot| slot.as_str() == Some(""))
+            {
+                *slot = Value::String(text);
+                Ok(value)
+            } else {
+                *task_text(input) = text;
+                drop(value);
+                serde_json::to_value(&*input)
+            }
+        }
+        Err(error) => {
+            *task_text(input) = text;
+            Err(error)
+        }
+    }
+}
+
 pub(super) fn callback_error(method: &str, error: &anyhow::Error) -> ProcessModuleRpcError {
     ProcessModuleRpcError::new(HOST_CALLBACK_ERROR, format!("{method} failed: {error:#}"))
 }

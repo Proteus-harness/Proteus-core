@@ -516,6 +516,9 @@ impl TurnDetails {
     }
 
     fn finish(mut self) -> Result<AppTurnAnalysis> {
+        // The completed scan's lookup tables are not part of the response.
+        drop(self.pending_models);
+        drop(self.tools);
         let mut detail = self
             .detail
             .ok_or_else(|| anyhow!("turn has no recorded admission"))?;

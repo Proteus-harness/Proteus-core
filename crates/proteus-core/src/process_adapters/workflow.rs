@@ -212,18 +212,7 @@ fn encode_workflow_pages(
 fn encode_workflow_input(
     input: &mut ProcessWorkflowInput,
 ) -> serde_json::Result<serde_json::Value> {
-    let text = &input.task.text;
-    if text.len() < 128 * 1024 || text.len() != text.capacity() {
-        return serde_json::to_value(input);
-    }
-
-    // The dispatcher retains history for negotiated checkpoints, but never
-    // reads task.text. Transfer a large tight prompt into the same wire field
-    // rather than duplicating it while the complete request is encoded.
-    let text = std::mem::take(&mut input.task.text);
-    let mut value = serde_json::to_value(input)?;
-    value["task"]["text"] = serde_json::Value::String(text);
-    Ok(value)
+    super::host_rpc::encode_task_input(input, |input| &mut input.task.text)
 }
 
 #[cfg(test)]
@@ -630,7 +619,8 @@ fn compact_checkpoint(
         && ack.history.history_replacement.is_none()
         && ack.messages.strip_prefix(prefix) == Some(ack.history.new_messages.as_slice())
     {
-        ack.messages.clear();
+        // The compact wire reply never reuses this full-history allocation.
+        ack.messages = Vec::new();
     }
 }
 
