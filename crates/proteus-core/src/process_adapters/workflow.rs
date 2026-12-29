@@ -127,7 +127,19 @@ impl Workflow for ProcessWorkflowAdapter {
             .invoke_with_dispatcher_factory(
                 PROCESS_WORKFLOW_METHOD,
                 input,
-                encode_workflow_input,
+                if [
+                    proteus_contracts::standard_process_authority::WORKFLOW_REF_PAGES,
+                    proteus_contracts::standard_process_authority::HISTORY_RUNS,
+                    proteus_contracts::standard_process_authority::WORKFLOW_HISTORY_REFS,
+                    WORKFLOW_CHECKPOINT_TAIL,
+                ]
+                .iter()
+                .all(|feature| self.client.supports_feature(feature))
+                {
+                    encode_workflow_pages
+                } else {
+                    encode_workflow_input
+                },
                 |input| {
                     let continuation = input.runtime.continuation.is_some();
                     let append = !continuation
@@ -179,6 +191,22 @@ struct ProcessWorkflowDispatcher {
     append: Option<Arc<append::Receipts>>,
     prefix: Option<Arc<Vec<CanonicalMessage>>>,
     runtime: Arc<WorkflowHostRuntime>,
+}
+
+fn encode_workflow_pages(
+    input: &mut ProcessWorkflowInput,
+) -> serde_json::Result<serde_json::Value> {
+    if input.runtime.continuation.is_some() || !super::history_runs::eligible(&input.history) {
+        return encode_workflow_input(input);
+    }
+    // Keep the exact projected history for the local dispatcher and receipts.
+    let opening = std::mem::take(&mut input.history);
+    let result = encode_workflow_input(input);
+    input.history = opening;
+    let mut wire = result?;
+    wire["history"] = super::ref_pages::encode_rows(&input.history)?;
+    wire["ref_pages"] = input.history.len().into();
+    Ok(wire)
 }
 
 fn encode_workflow_input(

@@ -157,14 +157,25 @@ impl HookHandler for ProcessHookAdapter {
                 }
             }
         }
-        let compact_refs = priming
+        let opening = if priming
             && reuse_input_messages.is_some()
             && self
                 .client
                 .supports_feature(crate::contracts::HOOK_INDEXED_HISTORY_FEATURE)
-            && self
-                .client
-                .supports_feature(proteus_contracts::standard_process_authority::HOOK_COMPACT_REFS);
+        {
+            use proteus_contracts::standard_process_authority::{
+                HOOK_COMPACT_REFS, HOOK_REF_PAGES,
+            };
+            if self.client.supports_feature(HOOK_REF_PAGES) {
+                Opening::Pages
+            } else if self.client.supports_feature(HOOK_COMPACT_REFS) {
+                Opening::Compact
+            } else {
+                Opening::Plain
+            }
+        } else {
+            Opening::Plain
+        };
         let response: ProcessHookResponse = self
             .client
             .invoke_with_dispatcher_and_cancel_check(
@@ -172,7 +183,7 @@ impl HookHandler for ProcessHookAdapter {
                 HookInvocation {
                     input,
                     reuse_input_messages,
-                    compact_refs: compact_refs.then_some(true),
+                    opening,
                 },
                 HookInvocation::encode,
                 Arc::new(super::operation_host::OperationHost::Hook(host.clone())),
@@ -235,12 +246,24 @@ mod selection_wire_tests {
                 conversation: None,
             },
             reuse_input_messages: Some(true),
-            compact_refs: None,
+            opening: Opening::Plain,
         };
         let mut expected = json!(request.input);
         expected["reuse_input_messages"] = json!(true);
         assert_eq!(request.encode().unwrap(), expected);
-        request.compact_refs = Some(true);
+        let mut paged = HookInvocation {
+            input: request.input.clone(),
+            reuse_input_messages: Some(true),
+            opening: Opening::Pages,
+        };
+        let page = paged.encode().unwrap();
+        assert_eq!(page["ref_pages"], 34);
+        assert!(page.get("compact_refs").is_none());
+        let rows = page["event"]["input"]["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], expected["event"]["input"]["messages"][0]);
+        assert!(rows[1].is_string());
+        request.opening = Opening::Compact;
         expected["compact_refs"] = json!(true);
         for row in &mut expected["event"]["input"]["messages"]
             .as_array_mut()
@@ -287,14 +310,20 @@ mod selection_wire_tests {
     }
 }
 
+enum Opening {
+    Plain,
+    Compact,
+    Pages,
+}
+
 #[derive(Serialize)]
 struct HookInvocation {
     #[serde(flatten)]
     input: HookInput,
     #[serde(skip_serializing_if = "Option::is_none")]
     reuse_input_messages: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compact_refs: Option<bool>,
+    #[serde(skip)]
+    opening: Opening,
 }
 
 impl HookInvocation {
@@ -302,15 +331,26 @@ impl HookInvocation {
     // revision check. Only the first, uncompressed set of stubs is expensive;
     // later calls already use run_v1 markers.
     fn encode(&mut self) -> serde_json::Result<serde_json::Value> {
-        if self.compact_refs != Some(true) {
+        if matches!(self.opening, Opening::Plain) {
             return serde_json::to_value(self);
         }
         let HookEvent::BeforeContext { input, .. } = &mut self.input.event else {
             unreachable!("only a shared BeforeContext can seed the hook")
         };
         let rows = std::mem::take(&mut input.messages);
-        let mut params = serde_json::to_value(self)?;
-        params["event"]["input"]["messages"] = history_runs::opening(rows)?;
+        let mut params = serde_json::to_value(&*self)?;
+        let encoded = match self.opening {
+            Opening::Pages => {
+                params["ref_pages"] = rows.len().into();
+                super::ref_pages::encode_rows(&rows)?
+            }
+            Opening::Compact => {
+                params["compact_refs"] = true.into();
+                history_runs::opening(rows)?
+            }
+            Opening::Plain => unreachable!(),
+        };
+        params["event"]["input"]["messages"] = encoded;
         Ok(params)
     }
 }

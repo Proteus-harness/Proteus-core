@@ -11,6 +11,7 @@ mod invocation_scope;
 mod mcp;
 mod model;
 mod policy;
+mod ref_pages;
 mod sandbox;
 mod session_storage;
 mod tool;

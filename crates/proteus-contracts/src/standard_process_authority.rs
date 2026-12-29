@@ -35,6 +35,9 @@ pub const HISTORY_RUNS: &str = "proteus.history_runs.v1";
 /// Hook opening only: encode v1 references as positional rows without the
 /// empty parts array and per-row object keys.
 pub const HOOK_COMPACT_REFS: &str = "hook.compact_refs.v1";
+/// Paged v1 references, negotiated per export. Both use the same record layout.
+pub const HOOK_REF_PAGES: &str = "hook.ref_pages.v1";
+pub const WORKFLOW_REF_PAGES: &str = "workflow.ref_pages.v1";
 pub const WORKFLOW_HISTORY_REFS: &str = "workflow.history_refs.v1";
 const NO_HOST_METHODS: &[&str] = &[];
 const NO_PROTOCOL_FEATURES: &[&str] = &[];
@@ -175,6 +178,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
             crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
             HISTORY_RUNS,
             HOOK_COMPACT_REFS,
+            HOOK_REF_PAGES,
         ],
         required_features: NO_PROTOCOL_FEATURES,
     },
@@ -240,6 +244,7 @@ pub const PROCESS_CONTRACT_AUTHORITIES: &[ProcessContractAuthority] = &[
         host_features: &[
             WORKFLOW_CHECKPOINT_TAIL,
             WORKFLOW_HISTORY_REFS,
+            WORKFLOW_REF_PAGES,
             HISTORY_RUNS,
             WORKFLOW_CHECKPOINT_APPEND,
         ],
@@ -384,6 +389,7 @@ mod tests {
                 crate::contracts::HOOK_INDEXED_HISTORY_FEATURE,
                 HISTORY_RUNS,
                 HOOK_COMPACT_REFS,
+                HOOK_REF_PAGES,
             ]
         );
         assert!(authority.required_features.is_empty());
