@@ -6,6 +6,7 @@ mod message_hash;
 pub use message_hash::history_message_sha256;
 mod metadata;
 pub use metadata::MessageMetadata;
+pub(crate) use metadata::hex as history_digest_hex;
 mod pages;
 pub use pages::{HistoryPages, StoredToolOutput};
 mod shared;

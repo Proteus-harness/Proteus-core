@@ -4,12 +4,14 @@
 use super::RuntimeHookChain;
 use crate::{
     contracts::{
-        ExecutionAttribution, HISTORY_REF_KEY, HistoryIndexPage, HistoryRowIdentity,
-        HistorySelection, HistorySelectionQuery, HookEvent, HookEventKind, HookHandler, HookInput,
+        ExecutionAttribution, HistoryIndexPage, HistoryRowIdentity, HistorySelection,
+        HistorySelectionQuery, HookEvent, HookEventKind, HookHandler, HookInput,
         WorkflowHistoryInterruption,
     },
     domain::MessageId,
-    model_standard::{CanonicalMessage, MessageMetadata, MessageParts, MessageRole},
+    model_standard::{
+        CanonicalMessage, MessageMetadata, MessageParts, MessageRole, history_message_sha256,
+    },
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -88,9 +90,7 @@ impl IndexedHistory {
                     matches!(row.role, MessageRole::Assistant | MessageRole::Tool),
                     "history projection cannot hide user or instruction rows"
                 );
-                let reference = serde_json::json!({ (HISTORY_REF_KEY):
-                    HistoryRowIdentity::from_message(row)?.sha256 })
-                .into();
+                let reference = MessageMetadata::from_history_digest(history_message_sha256(row)?);
                 entries.push(Entry {
                     index,
                     reference,

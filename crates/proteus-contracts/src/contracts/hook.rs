@@ -42,14 +42,10 @@ pub struct HistoryRowIdentity {
 
 impl HistoryRowIdentity {
     pub fn from_message(message: &CanonicalMessage) -> Result<Self> {
-        use std::fmt::Write;
-        let mut sha256 = String::with_capacity(64);
-        for byte in crate::model_standard::history_message_sha256(message)? {
-            write!(&mut sha256, "{byte:02x}")?;
-        }
+        let digest = crate::model_standard::history_message_sha256(message)?;
         Ok(Self {
             id: message.id,
-            sha256,
+            sha256: crate::model_standard::history_digest_hex(&digest),
         })
     }
 }

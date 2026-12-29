@@ -64,6 +64,13 @@ impl MessageMetadata {
         }
     }
 
+    /// Build the compact single-key representation directly. This only
+    /// constructs metadata: the receiving host still checks every reference
+    /// against the immutable prefix for the current invocation.
+    pub fn from_history_digest(digest: [u8; 32]) -> Self {
+        Self(Some(Arc::new(Repr::HistoryRef(digest, OnceLock::new()))))
+    }
+
     /// Digest of a reference that carries nothing else.
     pub fn history_ref_digest(&self) -> Option<&[u8; 32]> {
         match self.0.as_deref() {
@@ -103,13 +110,14 @@ fn reference(digest: &[u8; 32]) -> Value {
     serde_json::json!({ (HISTORY_REF_KEY): hex(digest) })
 }
 
-fn hex(digest: &[u8; 32]) -> String {
+pub(crate) fn hex(digest: &[u8; 32]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    digest
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 15])
-        .map(|digit| char::from(DIGITS[usize::from(digit)]))
-        .collect()
+    let mut text = String::with_capacity(64);
+    for &byte in digest {
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    text
 }
 
 /// Accepts exactly what [`hex`] writes, so that the text round-trips.
@@ -136,10 +144,10 @@ impl From<Value> for MessageMetadata {
         if value.is_null() {
             return Self(None);
         }
-        Self(Some(Arc::new(match parse_reference(&value) {
-            Some(digest) => Repr::HistoryRef(digest, OnceLock::new()),
-            None => Repr::Json(value),
-        })))
+        match parse_reference(&value) {
+            Some(digest) => Self::from_history_digest(digest),
+            None => Self(Some(Arc::new(Repr::Json(value)))),
+        }
     }
 }
 
@@ -216,6 +224,25 @@ impl<'de> Deserialize<'de> for MessageMetadata {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typed_references_serialize_like_the_original_without_materializing_a_map() {
+        for chunk in 0..8 {
+            let digest = std::array::from_fn(|i| (chunk * 32 + i) as u8);
+            let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let json = json!({ (HISTORY_REF_KEY): expected });
+            let reference = MessageMetadata::from_history_digest(digest);
+            assert_eq!(reference, MessageMetadata::from(json.clone()));
+            assert_eq!(
+                serde_json::to_vec(&reference).unwrap(),
+                serde_json::to_vec(&json).unwrap()
+            );
+            assert!(
+                matches!(reference.0.as_deref(), Some(Repr::HistoryRef(_, value)) if value.get().is_none())
+            );
+            assert_eq!(reference.into_value(), json);
+        }
+    }
 
     #[test]
     fn every_value_keeps_its_exact_json_and_equality() {
