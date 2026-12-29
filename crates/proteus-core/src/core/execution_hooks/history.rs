@@ -377,10 +377,12 @@ fn prime_page_end(rows: &[CanonicalMessage], start: usize) -> usize {
     let mut end = start;
     let mut budget = 4 * 1024 * 1024;
     for row in rows[start..].iter().take(256) {
-        // The certified UTF-8 body alone is too large for the remaining
-        // budget. This proves the same split even for the first row; the
-        // RPC still serializes/validates that singleton when sending it.
-        let len = if row
+        // The selection query just hashed the canonical JSON. Do not fault
+        // the body back in solely for sizing. Sending the actual page still
+        // reads and verifies the contents, including oversize singletons.
+        let len = if let Some(bytes) = row.cached_history_json_len() {
+            bytes
+        } else if row
             .parts
             .stored_plain_body_bytes()
             .is_some_and(|n| n >= budget)
@@ -402,6 +404,28 @@ fn prime_page_end(rows: &[CanonicalMessage], start: usize) -> usize {
 #[cfg(test)]
 mod prime_page_tests {
     use super::*;
+
+    #[test]
+    fn cached_prime_lengths_respect_the_exact_json_boundary_and_edits() {
+        let first = CanonicalMessage::text(MessageRole::Assistant, "\t\"\n🦀".repeat(1200));
+        let second = CanonicalMessage::text(MessageRole::Assistant, "");
+        let room = 4 * 1024 * 1024 - serde_json::to_vec(&[&first, &second]).unwrap().len();
+        let mut rows = [
+            first,
+            CanonicalMessage::text(MessageRole::Assistant, "x".repeat(room)),
+        ];
+        assert_eq!(prime_page_end(&rows, 0), 2);
+        for row in &rows {
+            HistoryRowIdentity::from_message(row).unwrap();
+            assert_eq!(
+                row.cached_history_json_len(),
+                Some(serde_json::to_vec(row).unwrap().len())
+            );
+        }
+        assert_eq!(prime_page_end(&rows, 0), 2);
+        rows[0].name = Some("escaped\n".to_string());
+        assert_eq!(prime_page_end(&rows, 0), 1);
+    }
 
     #[test]
     fn prime_planner_separates_oversize_cold_singletons_and_keeps_row_count_limit() {
@@ -426,8 +450,8 @@ mod prime_page_tests {
         assert_eq!(prime_page_end(&rows, 0), 256);
         assert_eq!(prime_page_end(&rows, 256), 258);
         assert_eq!(prime_page_end(&rows, 258), 259);
-        // Raw bytes are below the limit; JSON escaping still requires the
-        // exact serializer and puts the second cold body on its own page.
+        // The exact encoded length includes escapes even on a cold row
+        // whose raw body is below the limit.
         assert_eq!(prime_page_end(&rows, 259), 260);
         assert_eq!(prime_page_end(&rows, 260), 261);
         assert!(rows[258].parts.is_cold() && rows[259].parts.is_cold());

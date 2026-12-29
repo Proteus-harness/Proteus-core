@@ -286,6 +286,7 @@ fn corruption_is_detected_but_memo_equality_and_bindings_never_read_the_file() {
     .with_name("a")
     .with_metadata(json!({"n":-0.0}));
     let expected = assert_digest(&row);
+    let bytes = serde_json::to_vec(&row).unwrap().len();
     let id = row.parts[0].part_id;
     let mut row = spill(&pages, row);
     let plain = spill(&pages, text(8192));
@@ -305,6 +306,7 @@ fn corruption_is_detected_but_memo_equality_and_bindings_never_read_the_file() {
             .contains("checksum")
     );
     assert!(serde_json::to_vec(&plain).is_err());
+    assert_eq!(row.cached_history_json_len(), Some(bytes));
     assert_eq!(row, row.clone());
     assert_eq!(plain, plain.clone());
     assert_eq!(history_message_sha256(&row).unwrap(), expected);
@@ -392,6 +394,7 @@ fn checkpoint_rows_derive_facts_from_the_verified_body_and_detach_on_edit() {
     );
     let bytes = serde_json::to_vec(&row).unwrap();
     let (mut restored, _) = pages.read_prefix_row(&bytes).unwrap();
+    assert_eq!(restored.cached_history_json_len(), Some(bytes.len()));
     assert!(restored.parts.is_cold());
     assert!(restored.can_share_for_redaction());
     assert_eq!(restored.history_context_size(), row.history_context_size());
@@ -401,6 +404,7 @@ fn checkpoint_rows_derive_facts_from_the_verified_body_and_detach_on_edit() {
     };
     call.args["nested"] = json!([{"AcCeSs-ToKeN":"synthetic"}]);
     assert!(!restored.can_share_for_redaction());
+    assert_eq!(restored.cached_history_json_len(), None);
     assert_ne!(restored.history_context_size(), row.history_context_size());
     assert!(saved.can_share_for_redaction());
     assert!(saved.parts.is_cold());

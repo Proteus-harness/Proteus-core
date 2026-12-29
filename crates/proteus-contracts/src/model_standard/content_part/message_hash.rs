@@ -29,11 +29,17 @@ struct Header {
     role: super::MessageRole,
     phase: Option<super::MessagePhase>,
     tool_call_id: Option<Box<str>>,
+    // A size hint, not part of the key. Fits in Header's padding on 64-bit
+    // hosts. A row larger than u32 or without a saved header gets no hint.
+    json_bytes: Option<std::num::NonZeroU32>,
 }
 
 impl Header {
-    fn new(row: &CanonicalMessage) -> Self {
+    fn new(row: &CanonicalMessage, bytes: u64) -> Self {
         Self {
+            json_bytes: u32::try_from(bytes)
+                .ok()
+                .and_then(std::num::NonZeroU32::new),
             id: row.id,
             role: row.role.clone(),
             phase: row.phase,
@@ -108,12 +114,13 @@ impl Memo {
         {
             return Ok(saved.clone());
         }
-        Self::with_digest(row, compute(row)?)
+        let (digest, bytes) = compute(row)?;
+        Self::with_digest(row, digest, bytes)
     }
 
-    fn with_digest(row: &CanonicalMessage, digest: [u8; 32]) -> Result<Self> {
+    fn with_digest(row: &CanonicalMessage, digest: [u8; 32], bytes: u64) -> Result<Self> {
         let key = if plain(row) {
-            Key::Plain(Header::new(row))
+            Key::Plain(Header::new(row, bytes))
         } else {
             let labels = row.name.as_ref().map_or(0, String::len)
                 + row.tool_call_id.as_ref().map_or(0, String::len);
@@ -121,7 +128,7 @@ impl Memo {
                 hash: envelope(row)?,
                 shared: (labels <= MAX_LABEL_BYTES).then(|| {
                     Box::new(SharedEnvelope {
-                        header: Header::new(row),
+                        header: Header::new(row, bytes),
                         name: row.name.as_deref().map(Into::into),
                         metadata: row.metadata.identity(),
                     })
@@ -155,7 +162,24 @@ impl Memo {
             .as_ref()
             .try_into()
             .unwrap();
-        Ok((Self::with_digest(row, digest)?, digest))
+        Ok((Self::with_digest(row, digest, bytes.len() as u64)?, digest))
+    }
+}
+
+impl CanonicalMessage {
+    /// Exact compact JSON size captured with a previous digest. Match only
+    /// inexpensive, immutable identities: a miss must not read the backing
+    /// file or serialize metadata just to decide whether to use the hint.
+    pub fn cached_history_json_len(&self) -> Option<usize> {
+        let header = match &self.parts.memo()?.key {
+            Key::Plain(header) if plain(self) && header.matches(self) => header,
+            Key::Extended {
+                shared: Some(saved),
+                ..
+            } if saved.matches(self) => &saved.header,
+            _ => return None,
+        };
+        Some(header.json_bytes?.get() as usize)
     }
 }
 
@@ -164,12 +188,12 @@ pub fn history_message_sha256(message: &CanonicalMessage) -> Result<[u8; 32]> {
         if saved.matches(message)? {
             return Ok(saved.digest);
         }
-        return compute(message);
+        return Ok(compute(message)?.0);
     }
     // Body-free history references should remain compact: there is no
     // payload to avoid hashing, and many can share the same empty page.
     if message.parts.is_empty() && message.metadata.is_history_ref() {
-        return compute(message);
+        return Ok(compute(message)?.0);
     }
     let memo = Memo::for_page(message)?;
     let digest = memo.digest;
@@ -179,7 +203,7 @@ pub fn history_message_sha256(message: &CanonicalMessage) -> Result<[u8; 32]> {
     Ok(digest)
 }
 
-fn compute(message: &CanonicalMessage) -> Result<[u8; 32]> {
+fn compute(message: &CanonicalMessage) -> Result<([u8; 32], u64)> {
     const STACK_BYTES: usize = 1024;
     // Reserve half for the canonical envelope. A raw text byte can expand
     // into six JSON bytes, so even an all-control string need not be pre-scanned.
@@ -199,24 +223,30 @@ fn compute(message: &CanonicalMessage) -> Result<[u8; 32]> {
         let mut tail = &mut bytes[..];
         if serde_json::to_writer(&mut tail, message).is_ok() {
             let used = STACK_BYTES - tail.len();
-            return Ok(ring::digest::digest(&SHA256, &bytes[..used])
-                .as_ref()
-                .try_into()
-                .expect("SHA256 digest length"));
+            let digest = ring::digest::digest(&SHA256, &bytes[..used]);
+            return Ok((
+                digest.as_ref().try_into().expect("SHA256 digest length"),
+                used as u64,
+            ));
         }
         // If the canonical envelope grows, discard the partial encoding.
     }
-    hash_json(message).context("failed to hash canonical history message")
+    hash_and_size(message).context("failed to hash canonical history message")
 }
 
 pub(super) fn hash_json(value: &(impl serde::Serialize + ?Sized)) -> Result<[u8; 32]> {
+    Ok(hash_and_size(value)?.0)
+}
+
+fn hash_and_size(value: &(impl serde::Serialize + ?Sized)) -> Result<([u8; 32], u64)> {
     let mut writer = HashWriter::new();
     serde_json::to_writer(&mut writer, value)?;
-    Ok(writer
-        .finish()
-        .as_ref()
-        .try_into()
-        .expect("SHA256 digest length"))
+    let len = writer.sent + writer.used as u64;
+    let digest = writer.finish();
+    Ok((
+        digest.as_ref().try_into().expect("SHA256 digest length"),
+        len,
+    ))
 }
 
 /// The compact encoding of a decoded array, keeping only one owned part at
@@ -277,6 +307,7 @@ const HASH_BUFFER_BYTES: usize = 1024;
 
 struct HashWriter {
     digest: ring::digest::Context,
+    sent: u64,
     pending: [u8; HASH_BUFFER_BYTES],
     used: usize,
 }
@@ -285,6 +316,7 @@ impl HashWriter {
     fn new() -> Self {
         Self {
             digest: ring::digest::Context::new(&SHA256),
+            sent: 0,
             pending: [0; HASH_BUFFER_BYTES],
             used: 0,
         }
@@ -293,6 +325,7 @@ impl HashWriter {
     fn flush_pending(&mut self) {
         if self.used != 0 {
             self.digest.update(&self.pending[..self.used]);
+            self.sent += self.used as u64;
             self.used = 0;
         }
     }
@@ -310,6 +343,7 @@ impl std::io::Write for HashWriter {
         if bytes.len() >= HASH_BUFFER_BYTES {
             self.flush_pending();
             self.digest.update(bytes);
+            self.sent += bytes.len() as u64;
         } else {
             if bytes.len() > HASH_BUFFER_BYTES - self.used {
                 self.flush_pending();
@@ -487,7 +521,7 @@ mod tests {
             serde_json::json!({(crate::contracts::HISTORY_REF_KEY):"ab".repeat(32)}).into();
         assert_eq!(
             history_message_sha256(&row).unwrap(),
-            compute(&row).unwrap()
+            compute(&row).unwrap().0
         );
         assert!(row.parts.memo().is_none());
     }
@@ -573,6 +607,40 @@ mod tests {
             writer.finish().as_ref(),
             ring::digest::digest(&SHA256, &expected).as_ref()
         );
+    }
+
+    #[test]
+    fn json_length_is_local_to_the_exact_envelope_and_immutable_parts() {
+        use super::super::{ContentPart, MessagePhase};
+        for mut row in [
+            CanonicalMessage::text(MessageRole::Assistant, "small"),
+            CanonicalMessage::text(MessageRole::Tool, "\t\"\n🦀".repeat(1000))
+                .with_name("тест")
+                .with_tool_call_id("abc".into())
+                .with_metadata(serde_json::json!({"x": -0.0})),
+        ] {
+            assert_eq!(row.cached_history_json_len(), None);
+            history_message_sha256(&row).unwrap();
+            let original = row.clone();
+            let bytes = serde_json::to_vec(&row).unwrap().len();
+            assert_eq!(original.cached_history_json_len(), Some(bytes));
+            for changed in [
+                row.clone().with_id(crate::domain::new_message_id()),
+                row.clone().with_phase(MessagePhase::Commentary),
+                row.clone().with_name("new"),
+                row.clone().with_tool_call_id("different".into()),
+            ] {
+                assert_eq!(changed.cached_history_json_len(), None);
+            }
+            row.metadata["x"] = serde_json::json!(0.0);
+            assert_eq!(row.cached_history_json_len(), None);
+            let mut edited = original.clone();
+            edited.parts[0].payload = ContentPart::Text {
+                text: "changed".into(),
+            };
+            assert_eq!(edited.cached_history_json_len(), None);
+            assert_eq!(original.cached_history_json_len(), Some(bytes));
+        }
     }
 
     #[test]
