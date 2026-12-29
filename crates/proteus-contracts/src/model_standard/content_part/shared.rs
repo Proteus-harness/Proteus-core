@@ -281,7 +281,37 @@ impl Serialize for MessageParts {
 }
 impl<'de> Deserialize<'de> for MessageParts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::deserialize(deserializer).map(Self::from)
+        struct Parts;
+
+        impl<'de> serde::de::Visitor<'de> for Parts {
+            type Value = MessageParts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<MessageParts, A::Error> {
+                // JSON streams have no length hint. A Vec grown from zero reserves
+                // four large CanonicalParts even for the common single-part row.
+                // Wait for the first part, then bound preallocation as serde does.
+                let Some(first) = seq.next_element::<CanonicalPart>()? else {
+                    return Ok(MessageParts::default());
+                };
+                let limit = (1024 * 1024) / size_of::<CanonicalPart>();
+                let remaining = seq.size_hint().unwrap_or(0).min(limit - 1);
+                let mut parts = Vec::with_capacity(remaining + 1);
+                parts.push(first);
+                while let Some(part) = seq.next_element()? {
+                    parts.push(part);
+                }
+                Ok(parts.into())
+            }
+        }
+
+        deserializer.deserialize_seq(Parts)
     }
 }
 
@@ -418,4 +448,36 @@ fn a_mutation_detaches_exactly_one_row_and_keeps_the_wire_array() {
         serde_json::from_value::<CanonicalMessage>(wire).unwrap(),
         rows[0]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn decoding_parts_keeps_singletons_tight_and_accepts_the_full_sequence() {
+    use super::{CanonicalMessage, MessageRole};
+
+    for count in [0, 1, 2, 9] {
+        let row = CanonicalMessage::new(
+            MessageRole::Assistant,
+            (0..count)
+                .map(|index| ContentPart::Text {
+                    text: format!("строка {index} 🦀"),
+                })
+                .collect(),
+        );
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let value = serde_json::to_value(&row).unwrap();
+        for decoded in [
+            serde_json::from_slice::<CanonicalMessage>(&bytes).unwrap(),
+            serde_json::from_value::<CanonicalMessage>(value).unwrap(),
+        ] {
+            assert_eq!(decoded, row);
+            if count < 2 {
+                assert_eq!(decoded.parts.capacity(), count);
+            }
+        }
+    }
+    let row = CanonicalMessage::text(MessageRole::User, "valid");
+    let mut parts = serde_json::to_value(&row.parts).unwrap();
+    parts.as_array_mut().unwrap().push(serde_json::Value::Null);
+    assert!(serde_json::from_value::<MessageParts>(parts).is_err());
 }
