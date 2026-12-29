@@ -98,6 +98,24 @@ struct PreparedProcess {
     model: Option<ModelConfig>,
 }
 
+fn child_executable(configured: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(binary) = configured {
+        return Ok(binary);
+    }
+    // A portable upgrade can replace the public pathname between pool creation
+    // and the next spawn. Let exec resolve the running image, not the new file
+    // at the old path. This does not override a profile's explicit launcher.
+    #[cfg(target_os = "linux")]
+    {
+        let image = PathBuf::from("/proc/self/exe");
+        std::fs::metadata(&image)
+            .context("failed to resolve current executable for subagent children")?;
+        Ok(image)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::env::current_exe().context("failed to resolve current executable for subagent children")
+}
+
 impl ProcessAgentControl {
     pub(super) fn from_config(
         parsed: AgentControlConfig,
@@ -114,11 +132,7 @@ impl ProcessAgentControl {
             "detached workflow roles require the task surface"
         );
         let roles = RoleRegistry::build(parsed.roles)?;
-        let binary = match parsed.binary {
-            Some(binary) => binary,
-            None => std::env::current_exe()
-                .context("failed to resolve current executable for subagent children")?,
-        };
+        let binary = child_executable(parsed.binary)?;
         Ok(Self {
             coordinator,
             history_notifier,

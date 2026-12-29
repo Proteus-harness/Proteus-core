@@ -12,6 +12,47 @@ use crate::{
 };
 
 #[test]
+fn explicit_child_launcher_is_not_replaced() {
+    let binary = PathBuf::from("custom-agent");
+    assert_eq!(child_executable(Some(binary.clone())).unwrap(), binary);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn child_image_survives_replacement_of_the_public_path() {
+    // Isolate the rename in a private copy, never touch the test runner itself.
+    use std::{env, fs, process::Command};
+    const STAGE: &str = "PROTEUS_TEST_EXEC_GENERATION";
+    let launch = |path: &std::path::Path, stage: &str| {
+        let output = Command::new(path)
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(STAGE, stage)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    };
+    match env::var(STAGE).as_deref() {
+        Ok("parent") => {
+            let exe = env::current_exe().unwrap();
+            let target = child_executable(None).unwrap();
+            let dir = exe.parent().unwrap();
+            assert_eq!(exe.file_name().unwrap(), "proteus-test-generation");
+            fs::rename(&exe, dir.join("retired")).unwrap();
+            fs::write(&exe, b"replacement").unwrap();
+            launch(&target, "child");
+        }
+        Ok("child") => assert_eq!(env::current_exe().unwrap().file_name().unwrap(), "retired"),
+        _ => {
+            let tmp = tempfile::tempdir().unwrap();
+            let copy = tmp.path().join("proteus-test-generation");
+            fs::copy(env::current_exe().unwrap(), &copy).unwrap();
+            launch(&copy, "parent");
+        }
+    }
+}
+
+#[test]
 fn forward_filter_passes_tool_lifecycle_and_drops_child_telemetry() {
     assert!(should_forward_child_event(&Event::ToolCallRequested {
         parent_call_id: None,
