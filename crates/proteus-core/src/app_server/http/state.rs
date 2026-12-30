@@ -9,7 +9,10 @@ use std::{
 use bytes::Bytes;
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast};
 
-use crate::{core::AppConfig, path_gates::PathGates};
+use crate::{
+    core::{AppConfig, model_residency::WarmModels},
+    path_gates::PathGates,
+};
 
 use super::super::profile_watch::operations::Operations;
 use super::{AppServerEvent, AppServerHandle, security::HttpSecurity};
@@ -36,6 +39,7 @@ pub(super) struct HttpAppState {
     // Only operations on the same session must wait for terminal settlement.
     // Owners/waiters keep gates alive; the registry keeps only weak references.
     session_lifecycle: Arc<StdMutex<PathGates>>,
+    warm_models: WarmModels,
     pub(super) session_servers: Arc<Mutex<SessionServers>>,
     activity_events: broadcast::Sender<Arc<PublishedActivity>>,
     watched_sessions: Arc<StdMutex<HashSet<Arc<Path>>>>,
@@ -132,6 +136,7 @@ impl HttpAppState {
             operations_only: server.is_none(),
             managed_tui: false,
             session_lifecycle: Arc::default(),
+            warm_models: WarmModels::default(),
             session_servers: Arc::new(Mutex::new(SessionServers {
                 by_dir: session_servers,
                 closing: false,
@@ -306,6 +311,7 @@ impl HttpAppState {
 
         let registry = Arc::downgrade(&self.session_servers);
         let watched = Arc::downgrade(&server.inner);
+        let mut warm = self.warm_models.watch();
         let activity = self.activity_events.clone();
         let mut shutdown = self.shutdown.subscribe();
         let mut events = server.events.subscribe_events();
@@ -327,9 +333,9 @@ impl HttpAppState {
             let first_deadline = |since: tokio::time::Instant| (since, since + WORKER_IDLE_TIMEOUT);
             let mut reclaim = idle.borrow_and_update().map(first_deadline);
             loop {
-                let wait_until_idle = async move {
+                let wait_until_idle = async {
                     match reclaim {
-                        Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                        Some((_, deadline)) => warm.wait_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 };
@@ -340,6 +346,7 @@ impl HttpAppState {
                         if changed.is_err() {
                             break;
                         }
+                        warm.clear();
                         reclaim = idle.borrow_and_update().map(first_deadline);
                     }
                     _ = wait_until_idle => {
@@ -347,9 +354,15 @@ impl HttpAppState {
                         let Some(server) = registered_server().await else {
                             break;
                         };
-                        match server.release_idle_component_workers_since(Some(since)).await {
+                        // Recheck under the normal admission lock even on displacement.
+                        // No other watcher may directly retire this chat's workers.
+                        warm.clear();
+                        match server.retire_workers(Some(since), Some(&mut warm)).await {
                             Ok((_, next)) => reclaim = next.map(|deadline| (since, deadline)),
-                            Err(error) => eprintln!("warning: could not release idle component workers: {error:#}"),
+                            Err(error) => {
+                                warm.clear();
+                                eprintln!("warning: could not release idle component workers: {error:#}");
+                            }
                         }
                     }
                     received = events.recv() => {

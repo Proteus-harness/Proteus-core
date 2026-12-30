@@ -65,6 +65,10 @@ pub struct ProcessComponentConfig {
     /// has no live model continuation and uses the ordinary idle window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     http_model_idle_ms: Option<u32>,
+    /// Cap warm, post-turn copies per connection in one HTTP server. Not a
+    /// limit on concurrent requests. Absent preserves independent deadlines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_model_warm_limit: Option<std::num::NonZeroU16>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     release_after_discovery: bool,
     #[serde(default)]
@@ -128,6 +132,7 @@ impl ProcessComponentConfig {
             transport: None,
             release_when_idle: false,
             http_model_idle_ms: None,
+            http_model_warm_limit: None,
             release_after_discovery: false,
             description: None,
             icon,
@@ -261,6 +266,9 @@ impl ProcessComponentConfig {
         }
         if self.release_when_idle && self.exports.contains_key("session_storage") {
             bail!("{path}.release_when_idle cannot be used with session_storage exports");
+        }
+        if self.http_model_warm_limit.is_some() && self.http_model_idle_ms.is_none() {
+            bail!("{path}.http_model_warm_limit requires http_model_idle_ms");
         }
         if let Some(delay) = self.http_model_idle_ms {
             if self.exports.len() != 1 || !self.exports.contains_key("model") {
@@ -575,6 +583,10 @@ impl ProcessComponentLauncher {
 
     pub(crate) fn releases_when_idle(&self) -> bool {
         self.config.release_when_idle || self.config.http_model_idle_ms.is_some()
+    }
+
+    pub(crate) fn http_model_warm_limit(&self) -> Option<std::num::NonZeroU16> {
+        self.config.http_model_warm_limit
     }
 
     pub(crate) fn http_model_idle_timeout(&self) -> Option<Duration> {
@@ -1142,6 +1154,32 @@ mod tests {
                     .to_string()
                     .contains("http_model_idle_ms")
             );
+        }
+    }
+
+    #[test]
+    fn warm_limit_is_a_positive_count_and_requires_http_model_retirement() {
+        let mut input = serde_json::json!({
+            "command":"fixture", "exports":{"model":{"local":{}}},
+            "http_model_warm_limit":1
+        });
+        let parse = |value| serde_json::from_value::<ProcessComponentConfig>(value);
+        let check = |value| {
+            parse(value)
+                .unwrap()
+                .validate_for("fixture", "components.fixture")
+        };
+        assert!(
+            check(input.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("http_model_idle_ms")
+        );
+        input["http_model_idle_ms"] = 300_000.into();
+        check(input.clone()).unwrap();
+        for bad in [0, -1, 65536] {
+            input["http_model_warm_limit"] = bad.into();
+            assert!(parse(input.clone()).is_err());
         }
     }
 

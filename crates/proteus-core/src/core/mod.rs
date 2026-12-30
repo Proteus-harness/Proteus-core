@@ -19,6 +19,7 @@ mod execution_hooks;
 mod extension_operations;
 mod model_call_scope;
 mod model_context;
+pub(crate) mod model_residency;
 mod model_service;
 mod module_catalog;
 mod permission_mode;

@@ -299,15 +299,10 @@ async fn worker_reclamation_ignores_a_deadline_from_an_earlier_idle_period() {
     server.shutdown().await;
 }
 
-#[tokio::test]
-async fn http_model_idle_keeps_warm_runs_but_retires_read_only_sessions_and_restarts() {
-    use serde_json::json;
-
-    let root = tempfile::tempdir().unwrap();
-    let marker = root.path().join("model-pids");
+fn idle_model_config(marker: &std::path::Path) -> serde_json::Value {
     let fixture =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process_model.py");
-    let config = serde_json::from_value(json!({
+    serde_json::json!({
         "active_provider": "chosen",
         "providers": {"chosen":{"provider":"fixture","model":"test","stream":true}},
         "components": {"model-worker": {
@@ -320,8 +315,14 @@ async fn http_model_idle_keeps_warm_runs_but_retires_read_only_sessions_and_rest
                 "capabilities":crate::model_standard::ModelCapabilities::basic_text_and_tools(),
                 "hosted_tools":[],"session_options":[]}
         }}}
-    }))
-    .unwrap();
+    })
+}
+
+#[tokio::test]
+async fn http_model_idle_keeps_warm_runs_but_retires_read_only_sessions_and_restarts() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("model-pids");
+    let config = serde_json::from_value(idle_model_config(&marker)).unwrap();
     let server = crate::app_server::AgentAppServer::launch(config, root.path().into(), None)
         .await
         .unwrap();
@@ -396,6 +397,125 @@ async fn http_model_idle_keeps_warm_runs_but_retires_read_only_sessions_and_rest
     assert!(server.model_quota().await.unwrap().is_none());
     assert_eq!(starts(), 3);
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_model_warm_limit_is_per_route_and_rechecks_admission_before_retiring() {
+    use crate::core::model_residency::WarmModels;
+
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let marker = root.path().join("model-pids");
+    let starts = || std::fs::read_to_string(&marker).unwrap().lines().count();
+    let launch = async |cwd: &std::path::Path, endpoint: &str| {
+        let mut config = idle_model_config(&marker);
+        config["components"]["model-worker"]["http_model_warm_limit"] = 1.into();
+        config["module_config"]["model"]["fixture"]["endpoint"] = endpoint.into();
+        crate::app_server::AgentAppServer::launch(
+            serde_json::from_value(config).unwrap(),
+            cwd.to_owned(),
+            None,
+        )
+        .await
+        .unwrap()
+    };
+    let settle = async |server: &AppServerHandle, finished: Instant| {
+        server
+            .register_test_run("first", CancellationToken::new())
+            .await;
+        let mut runs = server.runs.lock().await;
+        let mut last = runs.active.take().unwrap().info;
+        last.status = AppRunStatus::Success;
+        runs.last = Some((last, finished));
+        runs.publish_worker_idle();
+        drop(runs);
+        server
+            .watch_worker_idle()
+            .await
+            .borrow_and_update()
+            .unwrap()
+    };
+    let current = launch(root.path(), "a").await;
+    let newer = launch(root.path(), "a").await;
+    let alternate = launch(root.path(), "b").await;
+    let elsewhere = launch(other.path(), "a").await;
+    assert_eq!(starts(), 4, "requests still have independent processes");
+    let pool = WarmModels::default();
+    let mut old_watch = pool.watch();
+    let mut new_watch = pool.watch();
+    let now = Instant::now();
+    let earlier = now - Duration::from_secs(2);
+    let expiry = |time| (0, Some(time + Duration::from_secs(300)));
+    let first = settle(&current, earlier).await;
+    assert_eq!(
+        current
+            .retire_workers(Some(first), Some(&mut old_watch))
+            .await
+            .unwrap(),
+        expiry(earlier)
+    );
+    let second = settle(&newer, now).await;
+    assert_eq!(
+        newer
+            .retire_workers(Some(second), Some(&mut new_watch))
+            .await
+            .unwrap(),
+        expiry(now)
+    );
+    bounded(old_watch.wait_until(now + Duration::from_secs(300))).await;
+    old_watch.clear();
+    for independent in [&alternate, &elsewhere] {
+        let since = settle(independent, earlier).await;
+        assert_eq!(
+            independent
+                .retire_workers(Some(since), Some(&mut pool.watch()))
+                .await
+                .unwrap(),
+            expiry(earlier)
+        );
+    }
+    // A stale wakeup cannot undo an intervening metadata read or new admission.
+    let mut idle = current.watch_worker_idle().await;
+    current.rearm_idle_worker_retirement().await;
+    assert_eq!(
+        current
+            .retire_workers(Some(first), Some(&mut old_watch))
+            .await
+            .unwrap(),
+        (0, None)
+    );
+    let updated = idle.borrow_and_update().unwrap();
+    assert_eq!(
+        current
+            .retire_workers(Some(updated), Some(&mut old_watch))
+            .await
+            .unwrap(),
+        (1, None)
+    );
+    assert!(newer.model_quota().await.unwrap().is_none());
+    assert_eq!(starts(), 4, "the winner's process must survive");
+    assert!(current.model_quota().await.unwrap().is_none());
+    assert_eq!(starts(), 5, "only the displaced worker restarts");
+    assert_eq!(
+        current.release_idle_component_workers().await.unwrap(),
+        0,
+        "stdio peers keep their worker"
+    );
+    let since = idle.borrow_and_update().unwrap();
+    current
+        .register_test_run("running", CancellationToken::new())
+        .await;
+    assert_eq!(
+        current
+            .retire_workers(Some(since), Some(&mut old_watch))
+            .await
+            .unwrap(),
+        (0, None)
+    );
+    current.runs.lock().await.active = None;
+    for server in [current, newer, alternate, elsewhere] {
+        server.shutdown().await;
+    }
 }
 
 #[tokio::test]

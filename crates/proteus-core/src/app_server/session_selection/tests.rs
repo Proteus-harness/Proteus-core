@@ -620,6 +620,7 @@ fn http_model_idle_keeps_the_existing_session_model_binding() {
     let mut descriptor = serde_json::to_value(&*component).unwrap();
     assert!(descriptor.get("http_model_idle_ms").is_none());
     descriptor["http_model_idle_ms"] = 300_000.into();
+    descriptor["http_model_warm_limit"] = 1.into();
     *component = serde_json::from_value(descriptor.clone()).unwrap();
     assert_eq!(serde_json::to_value(component).unwrap(), descriptor);
     assert_eq!(binding(&config, &path).unwrap(), before);

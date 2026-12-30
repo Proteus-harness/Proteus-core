@@ -251,11 +251,43 @@ impl RuntimeRegistry {
         Ok(self.release_idle_workers_after(None).await?.0)
     }
 
+    // Only the selected connection can have a continuation. Discovery on a
+    // different component in the same chat must not reserve a warm slot.
+    fn keep_model_warm(
+        &self,
+        component: &ProcessComponentLauncher,
+        workspace: &std::path::Path,
+        idle: &mut super::model_residency::HttpIdle<'_>,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let Some(finished) = idle.last_run.filter(|t| t.elapsed() < timeout) else {
+            return false;
+        };
+        let (Some(limit), Some(budget)) = (component.http_model_warm_limit(), &mut idle.budget)
+        else {
+            return true;
+        };
+        let Some(export) = self
+            .model_config
+            .as_ref()
+            .and_then(|model| self.model_exports.get(&model.provider))
+            .filter(|export| export.component_id() == component.component_id())
+        else {
+            return false;
+        };
+        // Use the same opaque, workspace- and credential-specific identity
+        // as model discovery. On an unresolved route keep its private timer.
+        let Ok(route) = export.execution_key(workspace) else {
+            return true;
+        };
+        budget.claim(route, limit, finished)
+    }
+
     /// Return the next model timeout relative to the last settled run. Process
     /// peers never pass an HTTP interval and keep their model for task resume.
     pub(crate) async fn release_idle_workers_after(
         &self,
-        http_idle: Option<std::time::Duration>,
+        mut http_idle: Option<super::model_residency::HttpIdle<'_>>,
     ) -> Result<(usize, Option<std::time::Duration>)> {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
@@ -271,10 +303,10 @@ impl RuntimeRegistry {
         let mut next = None;
         for component in &self.components[first..] {
             if let Some(timeout) = component.http_model_idle_timeout() {
-                let Some(elapsed) = http_idle else {
+                let Some(idle) = &mut http_idle else {
                     continue;
                 };
-                if elapsed < timeout {
+                if self.keep_model_warm(component, &workspace, idle, timeout) {
                     next = Some(timeout.min(next.unwrap_or(timeout)));
                     continue;
                 }

@@ -182,11 +182,19 @@ impl AppServerHandle {
         }
     }
 
-    /// Hold admission until broker retirement completes. Verify the HTTP
-    /// watcher's deadline belongs to the current idle period under that lock.
     pub(super) async fn release_idle_component_workers_since(
         &self,
         expected_idle_since: Option<Instant>,
+    ) -> Result<(usize, Option<Instant>)> {
+        self.retire_workers(expected_idle_since, None).await
+    }
+
+    /// Hold admission until broker retirement completes. Verify the HTTP
+    /// watcher's deadline belongs to the current idle period under that lock.
+    pub(super) async fn retire_workers(
+        &self,
+        expected_idle_since: Option<Instant>,
+        budget: Option<&mut crate::core::model_residency::WarmWatch>,
     ) -> Result<(usize, Option<Instant>)> {
         let _admission = self.message_admission.lock().await;
         let runs = self.runs.lock().await;
@@ -204,7 +212,7 @@ impl AppServerHandle {
         // A draft or a transcript opened only for reading has no live
         // continuation. It can retire at the ordinary first deadline.
         let http_idle = expected_idle_since
-            .map(|_| last_run.map_or(std::time::Duration::MAX, |time| time.elapsed()));
+            .map(|_| crate::core::model_residency::HttpIdle { last_run, budget });
         let (released, next) = self.runtime.release_idle_workers_after(http_idle).await?;
         Ok((
             released,

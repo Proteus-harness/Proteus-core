@@ -121,7 +121,7 @@ impl super::AgentRuntime {
 
     pub(crate) async fn release_idle_workers_after(
         &self,
-        http_idle: Option<std::time::Duration>,
+        http_idle: Option<crate::core::model_residency::HttpIdle<'_>>,
     ) -> anyhow::Result<(usize, Option<std::time::Duration>)> {
         let Ok(_run) = self.session.run_lock.try_lock() else {
             return Ok((0, None));
