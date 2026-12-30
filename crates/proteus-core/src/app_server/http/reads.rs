@@ -75,6 +75,9 @@ async fn read(
             super::responses::response_with_body(StatusCode::OK, mime, bytes::Bytes::from(bytes))
         }
         "/bootstrap" => json_response(StatusCode::OK, &bootstrap(state).await),
+        "/sessions" if super::query::has_query_flag(query, "order=created") => {
+            super::sessions::creation_catalog_response(state).await?
+        }
         "/sessions" => session_summaries_response(state, None).await?,
         "/history" => history_response(state, query).await?,
         "/history/page" => super::sessions::history_page_response(

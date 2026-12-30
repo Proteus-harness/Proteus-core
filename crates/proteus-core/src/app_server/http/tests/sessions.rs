@@ -260,6 +260,91 @@ async fn session_summaries_join_durable_activity_and_scope_drafts() {
 }
 
 #[tokio::test]
+async fn creation_catalog_is_opt_in_and_does_not_relabel_update_times() {
+    use crate::app_server::AppSessionSummary;
+    use proteus_contracts::contracts::{
+        SessionStorage, SessionStorageRequest as Request, SessionStorageResponse as Response,
+        StorageSessionSummary,
+    };
+
+    struct Fixture {
+        rows: Vec<StorageSessionSummary>,
+        display: bool,
+    }
+    #[async_trait::async_trait]
+    impl SessionStorage for Fixture {
+        fn supports_display_tail(&self) -> bool {
+            self.display
+        }
+
+        async fn execute(&self, request: Request) -> anyhow::Result<Response> {
+            self.execute_blocking(request)
+        }
+
+        fn execute_blocking(&self, request: Request) -> anyhow::Result<Response> {
+            match request {
+                Request::List { .. } if !self.display => Ok(Response::Sessions {
+                    sessions: self.rows.clone(),
+                }),
+                Request::ListCandidates { .. } if self.display => Ok(Response::Candidates {
+                    sessions: self.rows.iter().map(|row| row.descriptor.clone()).collect(),
+                }),
+                Request::ReadCache { .. } => Ok(Response::Metadata { document: None }),
+                _ => panic!("catalog must not open sessions or replay history"),
+            }
+        }
+    }
+
+    async fn read(state: &HttpAppState, path: &str) -> Vec<AppSessionSummary> {
+        let response = route_request(state.clone(), authed_get_request(path))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&response_bytes(response).await).unwrap()
+    }
+
+    let (mut state, server, _root) = test_state().await;
+    let base = server.runtime.session_store().unwrap().descriptor.clone();
+    let row = |id, created, updated| {
+        let mut descriptor = base.clone();
+        if id != 0 {
+            descriptor.session.session_id = uuid::Uuid::from_u128(id);
+            descriptor.local_path = Some(format!("/synthetic/{id}").into());
+        }
+        descriptor.created_at_ms = created;
+        descriptor.updated_at_ms = updated;
+        StorageSessionSummary {
+            descriptor,
+            message_count: 0,
+            preview: None,
+        }
+    };
+    for display in [false, true] {
+        // The oldest chat is live and was written last. The two newer
+        // ones were created simultaneously but have different activity.
+        let (a, b) = if display { (40, 80) } else { (80, 40) };
+        let mut rows = vec![row(1, 30, a), row(0, 10, 90), row(2, 30, b)];
+        if display {
+            rows.reverse();
+        }
+        state.storage = Some(Arc::new(Fixture { rows, display }));
+        let legacy = read(&state, "/sessions").await;
+        assert_eq!(legacy.len(), 3);
+        assert!(legacy[0].activity.is_some());
+        assert_eq!(legacy[0].updated_at_ms, Some(90));
+        assert_eq!(legacy[1].updated_at_ms, Some(80));
+        assert_eq!(legacy[2].updated_at_ms, Some(40));
+        let mut ordered = read(&state, "/sessions?order=created").await;
+        assert_eq!(ordered[0].session_id, uuid::Uuid::from_u128(2));
+        assert_eq!(ordered[1].session_id, uuid::Uuid::from_u128(1));
+        assert_eq!(ordered[2], legacy[0]);
+        ordered.sort_by_key(|row| std::cmp::Reverse(row.updated_at_ms));
+        assert_eq!(ordered, legacy);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn sessions_route_lists_uncached_and_stale_candidates_without_replay() {
     use crate::{
         core::{SessionStore, StorageService},

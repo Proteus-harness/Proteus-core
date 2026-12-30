@@ -37,10 +37,36 @@ pub(super) async fn session_summaries_response(
     ))
 }
 
+pub(super) async fn creation_catalog_response(state: &HttpAppState) -> Result<HttpResponse> {
+    let mut rows = catalog_rows(state, None).await?;
+    // Even simultaneous creations must not inherit storage enumeration,
+    // live roster iteration or last-write order as their tiebreaker.
+    rows.sort_unstable_by(|(a, left), (b, right)| {
+        a.map(std::cmp::Reverse)
+            .cmp(&b.map(std::cmp::Reverse))
+            .then_with(|| right.session_id.cmp(&left.session_id))
+            .then_with(|| right.session_dir.cmp(&left.session_dir))
+    });
+    Ok(encoded_json_response(
+        StatusCode::OK,
+        encode_rows(rows.into_iter().map(|(_, summary)| summary)),
+    ))
+}
+
 pub(super) async fn session_summaries(
     state: &HttpAppState,
     workspace: Option<PathBuf>,
 ) -> Result<Vec<AppSessionSummary>> {
+    let rows = catalog_rows(state, workspace).await?;
+    let mut summaries: Vec<_> = rows.into_iter().map(|(_, summary)| summary).collect();
+    sort_session_summaries(&mut summaries);
+    Ok(summaries)
+}
+
+async fn catalog_rows(
+    state: &HttpAppState,
+    workspace: Option<PathBuf>,
+) -> Result<Vec<(Option<i64>, AppSessionSummary)>> {
     let config_root = state.launch.config_path.as_deref().map(config_store_root);
     let stored_workspace = workspace.clone();
     let storage = state.storage.clone();
@@ -61,7 +87,7 @@ pub(super) async fn session_summaries(
     let mut summaries = stored_summaries;
 
     if !live.is_empty() {
-        for summary in &mut summaries {
+        for (_, summary) in &mut summaries {
             let session_key = canonical_session_key(&summary.session_dir);
             if let Some((key, server)) = live.get_key_value(session_key.as_ref()) {
                 matched_live.insert(key);
@@ -96,9 +122,14 @@ pub(super) async fn session_summaries(
             continue;
         }
         let activity = server.current_session_activity().await;
-        summaries.push(known_session_summary(server, store, activity, display_only).await?);
+        let summary = known_session_summary(server, store, activity, display_only).await?;
+        // A just-submitted HTTP draft can precede its first durable listing.
+        // Its reservation has no timestamp yet. Keep it ahead of dated rows
+        // instead of pinning it to the bottom as a 1970 conversation.
+        let created = store.descriptor.created_at_ms;
+        let pending = server.fresh_http_session && created == 0;
+        summaries.push(((!pending).then_some(created), summary));
     }
-    sort_session_summaries(&mut summaries);
     Ok(summaries)
 }
 

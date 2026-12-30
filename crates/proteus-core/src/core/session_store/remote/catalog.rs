@@ -49,22 +49,31 @@ fn list_entries(
     Ok(sessions)
 }
 
-/// Interactive catalogs can list sessions even when their display cache is
-/// absent or older than the journal. Opening a session validates the history.
+/// Keep the descriptor's creation time beside the display row until the
+/// HTTP catalog has merged live sessions. It is not part of the wire DTO.
 pub(crate) fn list_display(
     service: StorageService,
     config_root: &Path,
     workspace_path: Option<&Path>,
-) -> Result<Vec<AppSessionSummary>> {
+) -> Result<Vec<(Option<i64>, AppSessionSummary)>> {
+    let row = |descriptor: StorageSessionDescriptor, count, preview| {
+        let created = descriptor.created_at_ms;
+        catalog_summary(descriptor, count, preview).map(|summary| (Some(created), summary))
+    };
     if !service.supports_display_tail() {
-        return list(service, config_root, workspace_path, false);
+        return list_entries(service, config_root, workspace_path, false)?
+            .into_iter()
+            .map(|entry| row(entry.descriptor, entry.message_count, entry.preview))
+            .collect();
     }
+    // Interactive catalogs tolerate absent or stale display hints. Opening
+    // a session, not listing it, validates the history.
     candidates(service.clone(), config_root, workspace_path)?
         .into_iter()
         .map(|descriptor| {
             let (message_count, preview) =
                 RemoteSessionStore::catalog_hint(&service, &descriptor).unwrap_or_default();
-            catalog_summary(descriptor, message_count, preview)
+            row(descriptor, message_count, preview)
         })
         .collect()
 }

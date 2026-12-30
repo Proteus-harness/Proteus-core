@@ -1264,6 +1264,13 @@ store; stdio остаётся привязанным к одной session пр�
 - `GET /sessions` - durable session summaries из config store с optional
   live `activity` для sessions, открытых в текущем app-server process;
 - `GET /sessions/current` - тот же список, ограниченный workspace явно адресованной session;
+- `GET /sessions?order=created` — каталог по времени создания для Desktop.
+  Возвращает тот же массив `AppSessionSummary`, что и `/sessions`, но от новых
+  чатов к старым по `created_at_ms` из дескриптора хранилища. При равенстве
+  сравниваются `session_id`, затем `session_dir` по убыванию. Новый чат после
+  первого ввода до появления метки создания показывается перед датированными.
+  Активность не меняет порядок. `updated_at_ms` остаётся временем обновления;
+  `/sessions` и `/sessions/current` по умолчанию сортируют по нему;
 - `GET /pending` - snapshot pending approval/user-input запросов и ещё не
   доставленных root steering messages выбранной session для восстановления UI
   после initial load или SSE reconnect;
