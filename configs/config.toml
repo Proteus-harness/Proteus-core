@@ -255,6 +255,7 @@ shared_editor = "editor"
 
 [[agent_control.roles]]
 name = "explore"
+inherit_permission_mode = true
 description = "Read-only codebase explorer for focused research questions (find definitions, trace call paths, map structure). Returns concise findings with file paths and line numbers."
 parallel_safe = true
 max_processes = 4
@@ -279,8 +280,7 @@ project_doc_max_bytes = 32768
 project_instruction_files = ["AGENTS.override.md", "AGENTS.md"]
 
 [agent_control.roles.config.module_config.policy.codex_policy]
-ask_before = ["web_fetch"]
-allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff"]
+allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff", "web_fetch"]
 
 [agent_control.roles.config.components.reference-workflow]
 transport.max_frame_bytes = 134217728
@@ -470,9 +470,9 @@ stream_max_retries = 5
 manual_compact = true
 
 [agent_control.roles.config.module_config.policy.codex_policy]
-allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff", "request_user_input", "update_plan"]
+allow = ["skill", "search", "read_file", "read_many_files", "list_dir", "find_files", "grep", "git_status", "git_diff", "request_user_input", "update_plan", "web_fetch"]
 allow_sandboxed = []
-ask_before = ["web_fetch", "apply_patch", "write_file", "write_stdin", "lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
+ask_before = ["apply_patch", "write_file", "write_stdin", "lsp_diagnostics", "shell", "exec_command", "request_permissions", "remember_fact"]
 
 [agent_control.roles.config.module_config.context.codex_context]
 search_provider = "rg_search"

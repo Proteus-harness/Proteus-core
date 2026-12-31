@@ -289,9 +289,9 @@ async fn default_uses_bash_and_request_only_working_memory_with_read_only_recall
     let policy = child
         .process_export_config("policy", "codex_policy")
         .unwrap();
-    assert_eq!(policy["ask_before"], serde_json::json!(["web_fetch"]));
+    assert!(policy.get("ask_before").is_none());
     assert!(
-        !policy["allow"]
+        policy["allow"]
             .as_array()
             .unwrap()
             .iter()
@@ -318,7 +318,7 @@ async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
         &tools.get("spawn_agent").unwrap().spec().input_schema["properties"]["agent_type"]["enum"];
     assert_eq!(types, &serde_json::json!(["explore", "editor"]));
     for role in &root.agent_control.roles {
-        assert_eq!(role.inherit_permission_mode, role.name == "editor");
+        assert!(role.inherit_permission_mode, "{}", role.name);
     }
     let role = root
         .agent_control
@@ -347,7 +347,6 @@ async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
         ("tool", "shell_tools"),
         ("hook", "working_context"),
         ("workflow", "coding.codex_loop"),
-        ("policy", "codex_policy"),
         ("context", "codex_context"),
     ] {
         assert_eq!(
@@ -355,6 +354,25 @@ async fn default_editor_has_the_root_working_tools_but_not_its_delegation() {
             root.process_export_config(slot, id).unwrap()
         );
     }
+    // The editor differs from the root only on public page reads. In
+    // particular, commands and permission requests still require approval.
+    let mut expected = root
+        .process_export_config("policy", "codex_policy")
+        .unwrap();
+    expected["ask_before"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|v| v != "web_fetch");
+    expected["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push("web_fetch".into());
+    assert_eq!(
+        child
+            .process_export_config("policy", "codex_policy")
+            .unwrap(),
+        expected
+    );
     assert!(child.agent_control.roles.is_empty());
     assert_eq!(child_value["agent_control"]["surface"], "none");
     assert_eq!(child.instructions[0].text, root.instructions[0].text);
