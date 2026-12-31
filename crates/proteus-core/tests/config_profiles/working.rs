@@ -279,6 +279,24 @@ async fn default_uses_bash_and_request_only_working_memory_with_read_only_recall
         true
     );
     assert!(child.tools.enabled.iter().any(|tool| tool == "search"));
+    ModuleCatalog::from_config(&child).unwrap();
+    assert!(child.tools.enabled.iter().any(|tool| tool == "web_fetch"));
+    assert_eq!(child.components["web-fetch"].exports().count(), 1);
+    assert_eq!(
+        serde_json::to_value(&child.tools.owners["web_fetch"]).unwrap(),
+        serde_json::to_value(&profile.tools.owners["web_fetch"]).unwrap()
+    );
+    let policy = child
+        .process_export_config("policy", "codex_policy")
+        .unwrap();
+    assert_eq!(policy["ask_before"], serde_json::json!(["web_fetch"]));
+    assert!(
+        !policy["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "web_fetch")
+    );
     assert!(child.tools.enabled.iter().all(|tool| !matches!(
         tool.as_str(),
         "exec_command" | "shell" | "write_file" | "apply_patch"
