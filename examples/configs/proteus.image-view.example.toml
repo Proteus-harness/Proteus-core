@@ -1,0 +1,18 @@
+# Linux example. Replace both occurrences with the same absolute path.
+# Leave cwd unset: the MCP process starts in the active workspace.
+[[tools.mcp_servers]]
+name = "image"
+command = "/usr/bin/python3"
+args = ["-I", "-B", "/absolute/path/to/image_view.py"]
+protocol_version = "2025-11-25"
+safety = "RunsCommands"
+supports_parallel_tool_calls = false
+timeout_ms = 15000
+max_response_bytes = 2097152
+
+[tools.mcp_servers.sandbox]
+mode = "restricted"
+read_executable = true
+read_only = ["/usr/lib", "/usr/lib64", "/lib", "/lib64", ".", "/absolute/path/to/image_view.py"]
+read_write = []
+network = false
